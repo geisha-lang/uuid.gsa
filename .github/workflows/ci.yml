@@ -91,4 +91,4 @@ jobs:
           geisha test
           geisha test --release
           geisha --src-root src --target js -o /tmp/uuid_spec.mjs tests/spec.gsa
-          node /tmp/uuid_spec.mjs
+          node /tmp/uuid_spec.mjs --expect-no-entropy

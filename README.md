@@ -6,24 +6,24 @@ Pure-Geisha [RFC 9562](https://www.rfc-editor.org/rfc/rfc9562) UUID v4 and v7 li
 
 - **`Uuid` value type**: immutable 128-bit identifier (`MkUuid { hi: Int64, lo: Int64 }`) with `Eq`, unsigned big-endian 128-bit `Ord`, `Show`, and `std.codec.Encode` instances.
 - **UUID v4 (Random)**:
-  - `v4()`: uses two independent `std.rand.fromEntropy()` calls for 122 bits of random payload with version `4` and RFC 4122/9562 variant (`10xx`).
-  - `v4WithRng(rng)` / `v4FromI64(hi, lo)`: deterministic / caller-seeded generation.
+  - `v4(): Result Uuid UuidError`: uses two independent `std.rand.fromEntropy()` calls for 122 bits of random payload with version `4` and RFC 4122/9562 variant (`10xx`); **fails closed** with `Err(EntropyUnavailable)` on runtimes without non-deterministic system entropy.
+  - `v4WithRng(rng)` / `v4FromI64(hi, lo)`: deterministic / caller-seeded generation, available on all targets (Native & JS).
 - **UUID v7 (Unix Epoch Time-Ordered)**:
-  - `v7()`: monotonic UUID v7 backed by `sys.time.nowMs()` and a module-level monotonic generator.
-  - `V7Generator` (`v7GeneratorNew`, `v7GeneratorFromRng`, `v7Next`, `v7NextAt`, `v7FromParts`): implements RFC 9562 §6.2 Method 1 (12-bit dedicated monotonic counter in `rand_a` seeded with 11 random bits on each new millisecond, counter rollover timestamp advancement beyond 4096 UUIDs/ms, clock-rollback protection, and explicit `Err(TimestampExhausted)` at the 48-bit upper bound `maxV7TimestampMs = 281474976710655` ms so timestamps never wrap to `0`).
+  - `v7(): Result Uuid UuidError`: monotonic UUID v7 backed by `sys.time.nowMs()` and a lazy module-level monotonic generator; **fails closed** with `Err(EntropyUnavailable)` on runtimes without system entropy or `Err(TimestampExhausted)` at the 48-bit ceiling.
+  - `V7Generator` (`v7GeneratorNew`, `v7GeneratorFromRng`, `v7Next`, `v7NextAt`, `v7FromParts`): implements RFC 9562 §6.2 Method 1 (12-bit dedicated monotonic counter in `rand_a` seeded with 11 random bits on each new millisecond, counter rollover timestamp advancement beyond 4096 UUIDs/ms, clock-rollback protection, and explicit `Err(TimestampExhausted)` at `maxV7TimestampMs = 281474976710655` ms so timestamps never wrap to `0`).
   - `timestampMs(u)`: extracts the 48-bit Unix millisecond timestamp from v7 UUIDs.
-- **Constants & Inspection**: `nilUuid`, `maxUuid`, `maxV7TimestampMs`, `isNil`, `isMax`, `version`, `variant` (`VariantNcs`, `VariantRfc4122`, `VariantMicrosoft`, `VariantFuture`), `compareUuid`, `fromParts`, `uuidHi`, `uuidLo`.
-- **Strict Parsing (`parseUuid`)**: returns `Result Uuid UuidError` (`InvalidLength`, `InvalidHexChar`, `InvalidSeparator`, `InvalidFormat`, `InvalidByteLength`, `InvalidByteValue`, `TimestampExhausted`). Accepts case-insensitive:
+- **Constants & Inspection**: `nilUuid`, `maxUuid`, `maxV7TimestampMs`, `hasSystemEntropy`, `isNil`, `isMax`, `version`, `variant` (`VariantNcs`, `VariantRfc4122`, `VariantMicrosoft`, `VariantFuture`), `compareUuid`, `fromParts`, `uuidHi`, `uuidLo`.
+- **Strict Parsing (`parseUuid`)**: returns `Result Uuid UuidError` (`InvalidLength`, `InvalidHexChar`, `InvalidSeparator`, `InvalidFormat`, `InvalidByteLength`, `InvalidByteValue`, `TimestampExhausted`, `EntropyUnavailable`). Accepts case-insensitive:
   - 36-char canonical hyphenated (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`)
   - 32-char simple hex (`xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`)
   - 38-char braced (`{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`)
   - 45-char URN (`urn:uuid:xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`)
 - **Formatting & Bytes**: `toString` (canonical lowercase 8-4-4-4-12), `toUpperString`, `toSimpleHex`, `toUrn`, `toBraced`, `toBytes` (16-element big-endian `MutArray Int`), `fromBytes`.
 
-## Entropy & Target Notes
+## Entropy & Target Notes (Fail-Closed on JS / Wasm32)
 
-- **Native targets (`linux-x86_64`, `darwin-arm64`, Windows)**: `std.rand.fromEntropy()` reads OS cryptographic randomness (`arc4random_buf`, `/dev/urandom`, `BCryptGenRandom`), so `v4()` and `v7()` / `v7GeneratorNew()` are backed by OS entropy.
-- **JS target (`--target js` on Geisha `v0.3.0`)**: `std.rand.fromEntropy()` currently falls back to a runtime counter initialized from a fixed constant, meaning independent JS processes start from the same PRNG sequence. If your JS host requires cryptographic / WebCrypto / Node `crypto` randomness, inject host-supplied random bits via `v4FromI64`, `v4WithRng`, or `v7GeneratorFromRng` instead of relying on default `v4()` / `v7()`.
+- **Native targets (`linux-x86_64`, `darwin-arm64`, Windows)**: `std.rand.fromEntropy()` reads OS cryptographic randomness (`arc4random_buf`, `/dev/urandom`, `BCryptGenRandom`), so `hasSystemEntropy()` returns `true` and `v4()`, `v7()`, and `v7GeneratorNew()` return `Ok(...)`.
+- **JS & Wasm32 targets (Geisha `v0.3.0`)**: `std.rand.fromEntropy()` currently advances a fixed-step deterministic counter (`+ 0x9e3779b97f4a7c15`), so independent processes would otherwise produce identical UUID sequences. `uuid.gsa` detects this automatically (`hasSystemEntropy() == false`) and **fails closed** by returning `Err(EntropyUnavailable)` from `v4()`, `v7()`, and `v7GeneratorNew()`. On JS/Wasm32, inject host/WebCrypto randomness via `v4FromI64`, `v4WithRng`, or `v7GeneratorFromRng` (paired with `v7Next` / `v7NextAt`).
 
 ## Usage
 
@@ -41,13 +41,19 @@ use std.result.{Ok, Err}
 use std.str.{i64ToStr}
 
 def main(): Void = {
-    let id4 = v4();
-    let id7 = v7();
-    printLn("v4: " + toString(id4));
-    printLn("v7: " + toUrn(id7));
-    match timestampMs(id7) {
-        Some(ms) -> printLn("v7 timestamp (ms): " + i64ToStr(ms)),
-        None -> (),
+    match v4() {
+        Ok(id4) -> printLn("v4: " + toString(id4)),
+        Err(e) -> printLn("v4 error: " + formatUuidError(e)),
+    };
+    match v7() {
+        Ok(id7) -> {
+            printLn("v7: " + toUrn(id7));
+            match timestampMs(id7) {
+                Some(ms) -> printLn("v7 timestamp (ms): " + i64ToStr(ms)),
+                None -> (),
+            }
+        },
+        Err(e) -> printLn("v7 error: " + formatUuidError(e)),
     };
     match parseUuid("550e8400-e29b-41d4-a716-446655440000") {
         Ok(u) -> printLn("parsed: " + toString(u)),

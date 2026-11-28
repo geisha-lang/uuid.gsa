@@ -2,11 +2,13 @@
 //
 // Provides:
 // - `Uuid` immutable 128-bit value type (`Eq`, `Ord`, `Show`, `std.codec.Encode`)
-// - UUID v4 generation backed by `std.rand.fromEntropy` (OS CSPRNG on Native; see
-//   `v4` docs regarding Geisha v0.3.0 JS target) or deterministic `Rng`
+// - UUID v4 generation backed by OS entropy (`v4` returning `Result Uuid UuidError`,
+//   failing closed with `Err(EntropyUnavailable)` on runtimes without system entropy)
+//   plus caller-seeded `v4WithRng` / `v4FromI64` for all targets
 // - UUID v7 generation backed by `sys.time.nowMs` (48-bit Unix ms timestamp) with
 //   RFC 9562 §6.2 monotonic 12-bit sub-millisecond counter, clock-rollback protection,
-//   and explicit `Err(TimestampExhausted)` at the 48-bit ceiling (`281474976710655` ms)
+//   fail-closed `Err(EntropyUnavailable)` on non-entropy targets, and explicit
+//   `Err(TimestampExhausted)` at the 48-bit ceiling (`281474976710655` ms)
 // - Nil (`00000000-...`) and Max (`ffffffff-...`) UUID constants
 // - Strict parsing (`parseUuid`) supporting canonical 36-char hyphenated, 32-char simple hex,
 //   braced `{...}`, and `urn:uuid:` (case-insensitive) formats with typed `UuidError`
@@ -19,8 +21,6 @@ use std.buf.{StringBuf, bufWithCap, bufPushByte, bufPushStr, bufToString}
 use std.rand.{Rng, fromEntropy, nextI64}
 use std.str.{intToStr}
 use std.codec.{Encode, Value, strVal}
-use sys.io.{eprintLn}
-use sys.proc.{exit}
 use sys.time.{nowMs}
 
 // ============================================================================
@@ -83,6 +83,11 @@ pub data UuidError {
     /// 12-bit sub-millisecond counter (`4095`) are exhausted, or the supplied
     /// timestamp exceeds the 48-bit maximum.
     TimestampExhausted,
+    /// The current target runtime does not provide non-deterministic system
+    /// entropy via `std.rand.fromEntropy` (e.g. Geisha v0.3.0 JS / Wasm32
+    /// deterministic counter runtime). Use `v4WithRng`, `v4FromI64`, or
+    /// `v7GeneratorFromRng` with host-supplied randomness instead.
+    EntropyUnavailable,
 }
 
 /// Display conversion concept for human-readable string rendering.
@@ -201,6 +206,7 @@ pub instance Eq UuidError {
         (InvalidByteValue { index: i1, value: v1 }, InvalidByteValue { index: i2, value: v2 }) ->
             i1 == i2 && v1 == v2,
         (TimestampExhausted, TimestampExhausted) -> true,
+        (EntropyUnavailable, EntropyUnavailable) -> true,
         _ -> false,
     }
 }
@@ -221,6 +227,8 @@ pub def formatUuidError(err: UuidError): String = match err {
         "invalid UUID byte value " + intToStr(value) + " at index " + intToStr(index) + " (expected 0..255)",
     TimestampExhausted ->
         "UUID v7 48-bit timestamp/sequence space exhausted (max 281474976710655 ms, seq 4095)",
+    EntropyUnavailable ->
+        "system entropy is unavailable on this runtime; supply host randomness via v4WithRng, v4FromI64, or v7GeneratorFromRng",
 }
 
 pub instance Show UuidError {
@@ -265,6 +273,46 @@ def setVariantRfc4122(lo: Int64): Int64 = {
 }
 
 // ============================================================================
+// System Entropy Availability Detection (Fail-Closed on Non-Entropy Runtimes)
+// ============================================================================
+
+def rawEntropyI64(): Int64 = match fromEntropy() {
+    Rng(s) -> s,
+}
+
+// 0 = unprobed, 1 = available, -1 = unavailable
+def entropyStateCache: Cell (Int) = cellNew(0)
+
+/// Return `true` if `std.rand.fromEntropy()` provides non-deterministic
+/// system entropy on the current target runtime.
+///
+/// On Native targets (`arc4random_buf`, `/dev/urandom`, `BCryptGenRandom`),
+/// consecutive entropy draws are independent 64-bit random values and this
+/// returns `true`. On Geisha v0.3.0's JS and Wasm32 runtimes, `fromEntropy()`
+/// advances a fixed-increment counter (`+ 0x9e3779b97f4a7c15`), so consecutive
+/// deltas are identical and this returns `false` so default generators fail
+/// closed instead of emitting duplicate UUID sequences across processes.
+pub def hasSystemEntropy(): Bool = {
+    let cached = cellGet(entropyStateCache);
+    if (cached > 0) true
+    else if (cached < 0) false
+    else {
+        let s1 = rawEntropyI64();
+        let s2 = rawEntropyI64();
+        let s3 = rawEntropyI64();
+        let d1 = s2 - s1;
+        let d2 = s3 - s2;
+        if (d1 != d2) {
+            cellSet(entropyStateCache, 1);
+            true
+        } else {
+            cellSet(entropyStateCache, -1);
+            false
+        }
+    }
+}
+
+// ============================================================================
 // UUID v4 (Random — RFC 9562 Section 5.4)
 // ============================================================================
 
@@ -277,7 +325,7 @@ pub def v4FromI64(hi: Int64, lo: Int64): Uuid =
     }
 
 /// Generate a UUID v4 deterministically from a `std.rand.Rng`, returning
-/// the new UUID and the updated RNG state.
+/// the new UUID and the updated RNG state. Works on all targets (Native & JS).
 pub def v4WithRng(rng: Rng): (Uuid, Rng) = {
     let (hi, r1) = nextI64(rng);
     let (lo, r2) = nextI64(r1);
@@ -287,18 +335,18 @@ pub def v4WithRng(rng: Rng): (Uuid, Rng) = {
 /// Generate a random UUID v4 using two independent calls to `std.rand.fromEntropy`
 /// (providing 122 random payload bits with version = 4 and variant = RFC 4122).
 ///
-/// Platform note:
-/// - **Native targets**: `std.rand.fromEntropy` reads OS cryptographic randomness
-///   (`arc4random_buf` on macOS/BSD, `/dev/urandom` on Linux, `BCryptGenRandom` on Windows).
-/// - **JS target (Geisha v0.3.0)**: `std.rand.fromEntropy` currently uses a
-///   deterministic runtime counter initialized from a fixed constant, so independent
-///   JS processes start from the same sequence. For cryptographic randomness on JS,
-///   inject host entropy via `v4FromI64` or `v4WithRng`.
-pub def v4(): Uuid = {
-    let (hi, _) = nextI64(fromEntropy());
-    let (lo, _) = nextI64(fromEntropy());
-    v4FromI64(hi, lo)
-}
+/// Fails closed with `Err(EntropyUnavailable)` on runtimes whose `fromEntropy()`
+/// does not provide non-deterministic system entropy (such as Geisha v0.3.0's JS
+/// and Wasm32 targets). On those targets, inject host randomness via `v4FromI64`
+/// or `v4WithRng`.
+pub def v4(): Result (Uuid)(UuidError) =
+    if (!hasSystemEntropy()) {
+        Err(EntropyUnavailable)
+    } else {
+        let (hi, _) = nextI64(fromEntropy());
+        let (lo, _) = nextI64(fromEntropy());
+        Ok(v4FromI64(hi, lo))
+    }
 
 // ============================================================================
 // UUID v7 (Unix Epoch Time-Ordered — RFC 9562 Section 5.7 & Section 6.2)
@@ -323,13 +371,19 @@ pub def v7FromParts(tsMs: Int64, randA: Int, randB: Int64): Uuid = {
 
 /// Create a new monotonic `V7Generator` seeded via `std.rand.fromEntropy`.
 ///
-/// Platform note: on Native targets `std.rand.fromEntropy` reads OS randomness;
-/// on Geisha v0.3.0's JS target it uses a deterministic counter, so JS callers
-/// needing host/WebCrypto randomness should use `v7GeneratorFromRng`.
-pub def v7GeneratorNew(): V7Generator =
-    v7GeneratorFromRng(fromEntropy())
+/// Fails closed with `Err(EntropyUnavailable)` on runtimes without
+/// non-deterministic system entropy (such as Geisha v0.3.0's JS / Wasm32
+/// targets). On those targets, construct a generator with `v7GeneratorFromRng`
+/// using a host-supplied random seed.
+pub def v7GeneratorNew(): Result (V7Generator)(UuidError) =
+    if (!hasSystemEntropy()) {
+        Err(EntropyUnavailable)
+    } else {
+        Ok(v7GeneratorFromRng(fromEntropy()))
+    }
 
 /// Create a deterministic monotonic `V7Generator` from an explicit `std.rand.Rng`.
+/// Works on all targets (Native & JS).
 pub def v7GeneratorFromRng(rng: Rng): V7Generator =
     MkV7Generator {
         lastMs: cellNew(intToI64(-1)),
@@ -388,27 +442,25 @@ pub def v7NextAt(gen: V7Generator, tsMs: Int64): Result (Uuid)(UuidError) =
 pub def v7Next(gen: V7Generator): Result (Uuid)(UuidError) =
     v7NextAt(gen, nowMs())
 
-// Module-level default monotonic generator for `v7()`.
-def defaultV7Gen: V7Generator = v7GeneratorNew()
+// Lazy module-level default monotonic generator for `v7()`.
+def defaultV7GenCell: Cell (Option (V7Generator)) = cellNew(None)
 
 /// Generate a monotonic UUID v7 using the current wall-clock time (`sys.time.nowMs()`)
 /// and the module's default monotonic generator.
 ///
-/// Fails fast rather than silently wrapping if the 48-bit timestamp ceiling
-/// (year 10889 CE) is exhausted; use `v7Next` / `v7NextAt` to handle
-/// `Result Uuid UuidError` explicitly.
-///
-/// Platform note: on Native targets the default generator is seeded from OS
-/// randomness via `std.rand.fromEntropy`; on Geisha v0.3.0's JS target
-/// `fromEntropy` is deterministically counter-initialized, so JS callers
-/// requiring cryptographic randomness should construct a generator with
-/// `v7GeneratorFromRng`.
-pub def v7(): Uuid = match v7Next(defaultV7Gen) {
-    Ok(u) -> u,
-    Err(e) -> {
-        eprintLn("uuid.v7: " + formatUuidError(e));
-        exit(1);
-        nilUuid
+/// Returns `Err(EntropyUnavailable)` on runtimes without non-deterministic system
+/// entropy (such as Geisha v0.3.0's JS / Wasm32 targets), or `Err(TimestampExhausted)`
+/// if the 48-bit timestamp ceiling (`281474976710655` ms, seq `4095`) is exhausted.
+/// On non-entropy targets, construct a generator with `v7GeneratorFromRng` and
+/// call `v7Next` / `v7NextAt`.
+pub def v7(): Result (Uuid)(UuidError) = match cellGet(defaultV7GenCell) {
+    Some(gen) -> v7Next(gen),
+    None -> match v7GeneratorNew() {
+        Ok(gen) -> {
+            cellSet(defaultV7GenCell, Some(gen));
+            v7Next(gen)
+        },
+        Err(e) -> Err(e),
     },
 }
 

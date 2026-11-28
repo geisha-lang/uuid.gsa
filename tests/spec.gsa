@@ -2,10 +2,10 @@ use uuid.{
     Uuid, UuidVariant, UuidError, V7Generator,
     VariantNcs, VariantRfc4122, VariantMicrosoft, VariantFuture,
     InvalidLength, InvalidHexChar, InvalidSeparator, InvalidFormat,
-    InvalidByteLength, InvalidByteValue, TimestampExhausted,
+    InvalidByteLength, InvalidByteValue, TimestampExhausted, EntropyUnavailable,
     Show, show,
     nilUuid, maxUuid, maxV7TimestampMs, fromParts, uuidHi, uuidLo, isNil, isMax, compareUuid,
-    version, variant, timestampMs,
+    version, variant, timestampMs, hasSystemEntropy,
     v4FromI64, v4WithRng, v4,
     v7FromParts, v7GeneratorNew, v7GeneratorFromRng, v7NextAt, v7Next, v7,
     toString, toUpperString, toSimpleHex, toUrn, toBraced,
@@ -16,6 +16,7 @@ use std.result.{Ok, Err}
 use std.rand.{fromIntSeed}
 use std.str.{intToStr, i64ToStr}
 use std.codec.{encode, VStr}
+use sys.env.{argCount, argAt}
 use sys.time.{nowMs}
 use sys.io.{eprintLn}
 use sys.proc.{exit}
@@ -126,24 +127,45 @@ def main(): Void = {
     assertEqInt("v4_rng_ver", 4, version(detA));
     assertTrue("v4_rng_var", variant(detA) == VariantRfc4122);
 
-    // Generate 64 OS-entropy v4 UUIDs and verify version, variant, and uniqueness
-    let v4Arr = arrayNew(64, nilUuid);
-    let i4 = cellNew(0);
-    while (cellGet(i4) < 64) {
-        let idx = cellGet(i4);
-        let u = v4();
-        assertEqInt("v4_ver", 4, version(u));
-        assertTrue("v4_var", variant(u) == VariantRfc4122);
-        assertTrue("v4_not_nil", !isNil(u));
-        assertTrue("v4_gt_nil", nilUuid < u);
-        assertTrue("v4_lt_max", u < maxUuid);
-        let j = cellNew(0);
-        while (cellGet(j) < idx) {
-            assertTrue("v4_unique", arrayGet(v4Arr, cellGet(j)) != u);
-            cellSet(j, cellGet(j) + 1)
-        };
-        arraySet(v4Arr, idx, u);
-        cellSet(i4, idx + 1)
+    // Generate 64 OS-entropy v4 UUIDs on entropy-capable targets, or verify fail-closed on JS/Wasm
+    let expectNoEntropy = argCount() > 1 && argAt(1) == "--expect-no-entropy";
+    if (expectNoEntropy) {
+        assertTrue("js_no_system_entropy", !hasSystemEntropy());
+        assertTrue("js_v4_fail_closed", match v4() {
+            Err(EntropyUnavailable) -> true,
+            _ -> false,
+        });
+        assertTrue("js_v7_gen_fail_closed", match v7GeneratorNew() {
+            Err(EntropyUnavailable) -> true,
+            _ -> false,
+        });
+        assertTrue("js_v7_fail_closed", match v7() {
+            Err(EntropyUnavailable) -> true,
+            _ -> false,
+        })
+    } else {
+        assertTrue("native_has_system_entropy", hasSystemEntropy());
+        let v4Arr = arrayNew(64, nilUuid);
+        let i4 = cellNew(0);
+        while (cellGet(i4) < 64) {
+            let idx = cellGet(i4);
+            let u = match v4() {
+                Ok(id) -> id,
+                Err(e) -> { eprintLn("FAIL [v4]: " + formatUuidError(e)); exit(1); nilUuid },
+            };
+            assertEqInt("v4_ver", 4, version(u));
+            assertTrue("v4_var", variant(u) == VariantRfc4122);
+            assertTrue("v4_not_nil", !isNil(u));
+            assertTrue("v4_gt_nil", nilUuid < u);
+            assertTrue("v4_lt_max", u < maxUuid);
+            let j = cellNew(0);
+            while (cellGet(j) < idx) {
+                assertTrue("v4_unique", arrayGet(v4Arr, cellGet(j)) != u);
+                cellSet(j, cellGet(j) + 1)
+            };
+            arraySet(v4Arr, idx, u);
+            cellSet(i4, idx + 1)
+        }
     };
 
     // 4. UUID v7: RFC 9562 Appendix A.6 test vector
@@ -250,27 +272,65 @@ def main(): Void = {
         None -> { eprintLn("FAIL [v7_from_parts_clamps]: expected Some"); exit(1) },
     };
 
-    // 7. UUID v7: real wall-clock `v7()` tight-loop monotonicity
+    // 7. UUID v7: real wall-clock tight-loop monotonicity
+    // On Native, verify default `v7()` (OS-seeded). On JS (`--expect-no-entropy`),
+    // verify explicit-seeded `v7GeneratorFromRng` + `v7Next` works with `sys.time.nowMs()`.
     let tBefore = nowMs();
-    let prevReal = cellNew(v7());
-    assertEqInt("v7_real_0_ver", 7, version(cellGet(prevReal)));
-    assertTrue("v7_real_0_var", variant(cellGet(prevReal)) == VariantRfc4122);
-    let m = cellNew(1);
-    while (cellGet(m) < 200) {
-        let cur = v7();
-        assertEqInt("v7_real_ver", 7, version(cur));
-        assertTrue("v7_real_var", variant(cur) == VariantRfc4122);
-        assertTrue("v7_real_strict_lt", cellGet(prevReal) < cur);
-        cellSet(prevReal, cur);
-        cellSet(m, cellGet(m) + 1)
-    };
-    let tAfter = nowMs();
-    match timestampMs(cellGet(prevReal)) {
-        Some(ts) -> {
-            assertTrue("v7_real_ts_ge_start", ts >= tBefore);
-            assertTrue("v7_real_ts_reasonable", ts <= tAfter + intToI64(5000))
-        },
-        None -> { eprintLn("FAIL [v7_real_ts]: expected Some"); exit(1) },
+    if (expectNoEntropy) {
+        let seededGen = v7GeneratorFromRng(fromIntSeed(99999));
+        let prevSeeded = cellNew(match v7Next(seededGen) {
+            Ok(id) -> id,
+            Err(e) -> { eprintLn("FAIL [v7_seeded_0]: " + formatUuidError(e)); exit(1); nilUuid },
+        });
+        assertEqInt("v7_seeded_0_ver", 7, version(cellGet(prevSeeded)));
+        assertTrue("v7_seeded_0_var", variant(cellGet(prevSeeded)) == VariantRfc4122);
+        let m = cellNew(1);
+        while (cellGet(m) < 200) {
+            let cur = match v7Next(seededGen) {
+                Ok(id) -> id,
+                Err(e) -> { eprintLn("FAIL [v7_seeded]: " + formatUuidError(e)); exit(1); nilUuid },
+            };
+            assertEqInt("v7_seeded_ver", 7, version(cur));
+            assertTrue("v7_seeded_var", variant(cur) == VariantRfc4122);
+            assertTrue("v7_seeded_strict_lt", cellGet(prevSeeded) < cur);
+            cellSet(prevSeeded, cur);
+            cellSet(m, cellGet(m) + 1)
+        };
+        let tAfter = nowMs();
+        match timestampMs(cellGet(prevSeeded)) {
+            Some(ts) -> {
+                assertTrue("v7_seeded_ts_ge_start", ts >= tBefore);
+                assertTrue("v7_seeded_ts_reasonable", ts <= tAfter + intToI64(5000))
+            },
+            None -> { eprintLn("FAIL [v7_seeded_ts]: expected Some"); exit(1) },
+        }
+    } else {
+        let prevReal = cellNew(match v7() {
+            Ok(id) -> id,
+            Err(e) -> { eprintLn("FAIL [v7_real_0]: " + formatUuidError(e)); exit(1); nilUuid },
+        });
+        assertEqInt("v7_real_0_ver", 7, version(cellGet(prevReal)));
+        assertTrue("v7_real_0_var", variant(cellGet(prevReal)) == VariantRfc4122);
+        let m = cellNew(1);
+        while (cellGet(m) < 200) {
+            let cur = match v7() {
+                Ok(id) -> id,
+                Err(e) -> { eprintLn("FAIL [v7_real]: " + formatUuidError(e)); exit(1); nilUuid },
+            };
+            assertEqInt("v7_real_ver", 7, version(cur));
+            assertTrue("v7_real_var", variant(cur) == VariantRfc4122);
+            assertTrue("v7_real_strict_lt", cellGet(prevReal) < cur);
+            cellSet(prevReal, cur);
+            cellSet(m, cellGet(m) + 1)
+        };
+        let tAfter = nowMs();
+        match timestampMs(cellGet(prevReal)) {
+            Some(ts) -> {
+                assertTrue("v7_real_ts_ge_start", ts >= tBefore);
+                assertTrue("v7_real_ts_reasonable", ts <= tAfter + intToI64(5000))
+            },
+            None -> { eprintLn("FAIL [v7_real_ts]: expected Some"); exit(1) },
+        }
     };
 
     // 8. Parsing & formatting round-trips (hyphenated, simple hex, braced, URN, case-insensitive)
