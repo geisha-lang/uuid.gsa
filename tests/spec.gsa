@@ -466,5 +466,26 @@ def main(): Void = {
     assertTrue("var_ms", variant(mustParse("v_ms", "00000000-0000-0000-c000-000000000000")) == VariantMicrosoft);
     assertTrue("var_fut", variant(mustParse("v_fut", "00000000-0000-0000-e000-000000000000")) == VariantFuture);
 
+    // 11. Additional contract & boundary checks (negative v7 tsMs clamp, separator positions, byte bounds)
+    let clampedNeg = v7FromParts(intToI64(-42), 0x123, intToI64(0));
+    assertEqInt("v7_neg_ver", 7, version(clampedNeg));
+    assertTrue("v7_neg_var", variant(clampedNeg) == VariantRfc4122);
+    match timestampMs(clampedNeg) {
+        Some(ts) -> assertEqI64("v7_neg_clamped_0", intToI64(0), ts),
+        None -> { eprintLn("FAIL [v7_neg_clamped_0]: expected Some"); exit(1) },
+    };
+    assertTrue("err_bad_sep_13", match parseUuid("550e8400-e29bX41d4-a716-446655440000") {
+        Err(InvalidSeparator { position: 13, byte: 88 }) -> true,
+        _ -> false,
+    });
+    assertTrue("err_braced_bad_sep", match parseUuid("{550e8400-e29b-41d4Xa716-446655440000}") {
+        Err(InvalidSeparator { position: 19, byte: 88 }) -> true,
+        _ -> false,
+    });
+    let maxBytes = toBytes(maxUuid);
+    assertEqInt("max_bytes_len", 16, arrayLen(maxBytes));
+    assertEqInt("max_byte_0", 255, arrayGet(maxBytes, 0));
+    assertEqInt("max_byte_15", 255, arrayGet(maxBytes, 15));
+
     printLn("uuid.gsa: all tests passed!")
 }
