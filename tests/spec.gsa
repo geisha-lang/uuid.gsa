@@ -1,5 +1,5 @@
 use uuid.{
-    Uuid, UuidVariant, UuidError, V7Generator,
+    Uuid, UuidVariant, UuidError, V7Generator, MkV7Generator,
     VariantNcs, VariantRfc4122, VariantMicrosoft, VariantFuture,
     InvalidLength, InvalidHexChar, InvalidSeparator, InvalidFormat,
     InvalidByteLength, InvalidByteValue, TimestampExhausted, EntropyUnavailable,
@@ -13,7 +13,7 @@ use uuid.{
 }
 use std.option.{Some, None}
 use std.result.{Ok, Err}
-use std.rand.{fromIntSeed}
+use std.rand.{Rng, fromIntSeed, nextI64}
 use std.str.{intToStr, i64ToStr}
 use std.codec.{encode, VStr}
 use std.task.{spawn, await}
@@ -486,6 +486,47 @@ def main(): Void = {
     assertEqInt("max_bytes_len", 16, arrayLen(maxBytes));
     assertEqInt("max_byte_0", 255, arrayGet(maxBytes, 0));
     assertEqInt("max_byte_15", 255, arrayGet(maxBytes, 15));
+
+    // 12. v7NextAt RNG writeback & negative lastSeq edge regressions
+    // (a) tsMs > maxV7TimestampMs does not advance gen.rng
+    let gOver = v7GeneratorFromRng(fromIntSeed(101));
+    assertTrue("v7_over_max_err", match v7NextAt(gOver, maxV7TimestampMs + intToI64(1)) {
+        Err(TimestampExhausted) -> true,
+        _ -> false,
+    });
+    assertTrue("v7_over_max_rng_unchanged", match (cellGet(gOver.rng), fromIntSeed(101)) {
+        (Rng(a), Rng(b)) -> a == b,
+    });
+    let gOverRef = v7GeneratorFromRng(fromIntSeed(101));
+    assertTrue("v7_over_max_next_uuid_matches_fresh",
+        mustV7At("over_after", gOver, intToI64(1000)) == mustV7At("over_ref", gOverRef, intToI64(1000)));
+
+    // (b) tsMs <= maxV7TimestampMs exhaustion still advances gen.rng twice (nextI64 x 2)
+    let gExh = MkV7Generator {
+        lastMs: cellNew(maxV7TimestampMs),
+        lastSeq: cellNew(4095),
+        rng: cellNew(fromIntSeed(202)),
+    };
+    assertTrue("v7_exh_err", match v7NextAt(gExh, maxV7TimestampMs) {
+        Err(TimestampExhausted) -> true,
+        _ -> false,
+    });
+    let (_, r1Exh) = nextI64(fromIntSeed(202));
+    let (_, r2Exh) = nextI64(r1Exh);
+    assertTrue("v7_exh_rng_advanced_twice", match (cellGet(gExh.rng), r2Exh) {
+        (Rng(a), Rng(b)) -> a == b,
+    });
+
+    // (c) Negative public lastSeq (e.g. -2 at maxV7TimestampMs) succeeds with nextSeq = -1
+    let gNegSeq = MkV7Generator {
+        lastMs: cellNew(maxV7TimestampMs),
+        lastSeq: cellNew(-2),
+        rng: cellNew(fromIntSeed(303)),
+    };
+    let uNegSeq = mustV7At("v7_neg_seq", gNegSeq, maxV7TimestampMs);
+    assertEqInt("v7_neg_seq_ver", 7, version(uNegSeq));
+    assertTrue("v7_neg_seq_var", variant(uNegSeq) == VariantRfc4122);
+    assertEqInt("v7_neg_seq_next", -1, cellGet(gNegSeq.lastSeq));
 
     printLn("uuid.gsa: all tests passed!")
 }

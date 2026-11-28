@@ -445,18 +445,31 @@ verified def v7Step(
     prevSeq: Int,
     rng: Rng,
     tsMs: Int64
-): Result ((Uuid, Int64, Int, Rng))(UuidError)
-    ensures res -> match res {
-        Ok((u, nextMs, nextSeq, _)) -> version(u) == 7 && variant(u) == VariantRfc4122
-            && nextSeq >= 0 && nextSeq <= 0xFFF
-            && ((prevMs <= ((intToI64(1) << 48) - intToI64(1))) ==> (nextMs >= intToI64(0) && nextMs <= ((intToI64(1) << 48) - intToI64(1)))),
-        Err(TimestampExhausted) -> true,
-        Err(_) -> false,
+): (Result ((Uuid, Int64, Int))(UuidError), Rng)
+    ensures out -> {
+        let maxTs = (intToI64(1) << 48) - intToI64(1);
+        ((tsMs > maxTs) ==> match out {
+            (Err(TimestampExhausted), nextRng) -> match (rng, nextRng) {
+                (Rng(s0), Rng(s1)) -> s0 == s1,
+            },
+            _ -> false,
+        })
+            && match out {
+                (Ok((u, nextMs, nextSeq)), _) -> version(u) == 7 && variant(u) == VariantRfc4122
+                    && tsMs <= maxTs
+                    && ((prevMs <= maxTs) ==> (nextMs >= intToI64(0) && nextMs <= maxTs))
+                    && ((intToI64(0) <= prevMs && prevMs <= maxTs && 0 <= prevSeq && prevSeq <= 0xFFF) ==>
+                        (0 <= nextSeq && nextSeq <= 0xFFF
+                            && intToI64(0) <= nextMs && nextMs <= maxTs
+                            && ((nextMs > prevMs) || (nextMs == prevMs && nextSeq > prevSeq)))),
+                (Err(TimestampExhausted), _) -> true,
+                (Err(_), _) -> false,
+            }
     }
 = {
     let maxTs = (intToI64(1) << 48) - intToI64(1);
     if (tsMs > maxTs) {
-        Err(TimestampExhausted)
+        (Err(TimestampExhausted), rng)
     } else {
         let clampedTs = if (tsMs < intToI64(0)) intToI64(0) else tsMs;
         let (randAWord, r1) = nextI64(rng);
@@ -465,16 +478,16 @@ verified def v7Step(
         if (clampedTs > prevMs) {
             // Fresh millisecond: seed 12-bit counter with MSB = 0 (11 random bits: 0..2047)
             let seq = i64ToInt((randAWord >>> 53) & intToI64(0x7FF));
-            Ok((v7FromParts(clampedTs, seq, randB), clampedTs, seq, r2))
+            (Ok((v7FromParts(clampedTs, seq, randB), clampedTs, seq)), r2)
         } else {
-            let nextSeq = prevSeq + 1;
-            if (nextSeq <= 0xFFF && nextSeq >= 0) {
-                Ok((v7FromParts(prevMs, nextSeq, randB), prevMs, nextSeq, r2))
+            if (prevSeq < 0xFFF) {
+                let nextSeq = prevSeq + 1;
+                (Ok((v7FromParts(prevMs, nextSeq, randB), prevMs, nextSeq)), r2)
             } else if (prevMs >= maxTs) {
-                Err(TimestampExhausted)
+                (Err(TimestampExhausted), r2)
             } else {
                 let bumpedMs = prevMs + intToI64(1);
-                Ok((v7FromParts(bumpedMs, 0, randB), bumpedMs, 0, r2))
+                (Ok((v7FromParts(bumpedMs, 0, randB), bumpedMs, 0)), r2)
             }
         }
     }
@@ -497,11 +510,12 @@ pub verified def v7NextAt(gen: V7Generator, tsMs: Int64): Result (Uuid)(UuidErro
     let prevMs = cellGet(gen.lastMs);
     let prevSeq = cellGet(gen.lastSeq);
     let rng = cellGet(gen.rng);
-    match v7Step(prevMs, prevSeq, rng, tsMs) {
-        Ok((u, nextMs, nextSeq, nextRng)) -> {
+    let (res, nextRng) = v7Step(prevMs, prevSeq, rng, tsMs);
+    cellSet(gen.rng, nextRng);
+    match res {
+        Ok((u, nextMs, nextSeq)) -> {
             cellSet(gen.lastMs, nextMs);
             cellSet(gen.lastSeq, nextSeq);
-            cellSet(gen.rng, nextRng);
             Ok(u)
         },
         Err(e) -> Err(e),
