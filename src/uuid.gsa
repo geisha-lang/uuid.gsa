@@ -1,0 +1,633 @@
+// Pure-Geisha RFC 9562 UUID v4 and v7 library (`uuid`).
+//
+// Provides:
+// - `Uuid` immutable 128-bit value type (`Eq`, `Ord`, `Show`, `std.codec.Encode`)
+// - UUID v4 generation backed by OS entropy (`std.rand.fromEntropy`) or deterministic `Rng`
+// - UUID v7 generation backed by `sys.time.nowMs` (48-bit Unix ms timestamp) with
+//   RFC 9562 §6.2 monotonic 12-bit sub-millisecond counter & clock-rollback protection
+// - Nil (`00000000-...`) and Max (`ffffffff-...`) UUID constants
+// - Strict parsing (`parseUuid`) supporting canonical 36-char hyphenated, 32-char simple hex,
+//   braced `{...}`, and `urn:uuid:` (case-insensitive) formats with typed `UuidError`
+// - Canonical formatting (`toString`, `toUpperString`, `toSimpleHex`, `toUrn`, `toBraced`)
+//   and 16-byte big-endian conversion (`toBytes`, `fromBytes`)
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.buf.{StringBuf, bufWithCap, bufPushByte, bufPushStr, bufToString}
+use std.rand.{Rng, fromEntropy, nextI64}
+use std.str.{intToStr}
+use std.codec.{Encode, Value, strVal}
+use sys.time.{nowMs}
+
+// ============================================================================
+// Core Types & Concepts
+// ============================================================================
+
+/// Immutable 128-bit RFC 9562 Universally Unique Identifier stored as two
+/// big-endian 64-bit halves (`hi`: bytes 0..7, `lo`: bytes 8..15).
+pub data Uuid {
+    MkUuid {
+        hi: Int64,
+        lo: Int64,
+    },
+}
+
+/// UUID variant classification per RFC 9562 Section 4.1.
+pub data UuidVariant {
+    /// Reserved for NCS backward compatibility (bit pattern `0xxx`).
+    VariantNcs,
+    /// RFC 9562 / RFC 4122 standard variant (bit pattern `10xx`).
+    VariantRfc4122,
+    /// Reserved for Microsoft Corporation backward compatibility (bit pattern `110x`).
+    VariantMicrosoft,
+    /// Reserved for future definition (bit pattern `111x`).
+    VariantFuture,
+}
+
+/// Structured error returned when parsing a UUID string or byte array fails.
+pub data UuidError {
+    /// Input string length does not match any supported UUID format
+    /// (32-char simple hex, 36-char hyphenated, 38-char braced, or 45-char URN).
+    InvalidLength {
+        expected: String,
+        actual: Int,
+    },
+    /// Encountered a non-hexadecimal byte at the given 0-based byte offset.
+    InvalidHexChar {
+        position: Int,
+        byte: Int,
+    },
+    /// Expected `-` at one of the canonical separator positions (`8, 13, 18, 23`).
+    InvalidSeparator {
+        position: Int,
+        byte: Int,
+    },
+    /// Malformed `{...}` braces or `urn:uuid:` prefix.
+    InvalidFormat {
+        message: String,
+    },
+    /// Byte array length was not 16.
+    InvalidByteLength {
+        actual: Int,
+    },
+    /// Byte array contained an integer outside `0..255`.
+    InvalidByteValue {
+        index: Int,
+        value: Int,
+    },
+}
+
+/// Display conversion concept for human-readable string rendering.
+pub concept Show a {
+    show: (a) -> String
+}
+
+/// Stateful monotonic UUID v7 generator implementing RFC 9562 Section 6.2
+/// (Method 1: 12-bit dedicated monotonic counter in `rand_a` with rollover
+/// timestamp advancement and clock-rollback protection).
+pub data V7Generator {
+    MkV7Generator {
+        lastMs: Cell (Int64),
+        lastSeq: Cell (Int),
+        rng: Cell (Rng),
+    },
+}
+
+// ============================================================================
+// Constants & Constructors
+// ============================================================================
+
+/// The Nil UUID (`00000000-0000-0000-0000-000000000000`, RFC 9562 Section 5.9).
+pub def nilUuid: Uuid = MkUuid { hi: intToI64(0), lo: intToI64(0) }
+
+/// The Max UUID (`ffffffff-ffff-ffff-ffff-ffffffffffff`, RFC 9562 Section 5.10).
+pub def maxUuid: Uuid = MkUuid { hi: intToI64(-1), lo: intToI64(-1) }
+
+/// Construct a `Uuid` directly from its upper 64 bits (`hi`, bytes 0..7)
+/// and lower 64 bits (`lo`, bytes 8..15).
+pub def fromParts(hi: Int64, lo: Int64): Uuid = MkUuid { hi: hi, lo: lo }
+
+/// Return the upper 64 bits (bytes 0..7) of a `Uuid`.
+pub def uuidHi(u: Uuid): Int64 = u.hi
+
+/// Return the lower 64 bits (bytes 8..15) of a `Uuid`.
+pub def uuidLo(u: Uuid): Int64 = u.lo
+
+/// Return `true` if `u` is the Nil UUID (`00000000-0000-0000-0000-000000000000`).
+pub def isNil(u: Uuid): Bool =
+    u.hi == intToI64(0) && u.lo == intToI64(0)
+
+/// Return `true` if `u` is the Max UUID (`ffffffff-ffff-ffff-ffff-ffffffffffff`).
+pub def isMax(u: Uuid): Bool =
+    u.hi == intToI64(-1) && u.lo == intToI64(-1)
+
+// ============================================================================
+// Comparison & Concept Instances
+// ============================================================================
+
+def compareU64(a: Int64, b: Int64): Int = {
+    let signBit = intToI64(1) << 63;
+    let ua = a ^ signBit;
+    let ub = b ^ signBit;
+    if (ua < ub) -1 else if (ua > ub) 1 else 0
+}
+
+/// Compare two `Uuid` values in unsigned big-endian 128-bit order,
+/// returning `-1`, `0`, or `1`.
+pub def compareUuid(a: Uuid, b: Uuid): Int = {
+    let c = compareU64(a.hi, b.hi);
+    if (c != 0) c else compareU64(a.lo, b.lo)
+}
+
+pub instance Eq Uuid {
+    def eq(a, b) = a.hi == b.hi && a.lo == b.lo
+}
+
+pub instance Ord Uuid {
+    def compare(a, b) = compareUuid(a, b)
+}
+
+pub instance Show Uuid {
+    def show(u) = toString(u)
+}
+
+pub instance Encode Uuid {
+    def encode(u) = strVal(toString(u))
+}
+
+pub instance Eq UuidVariant {
+    def eq(a, b) = match (a, b) {
+        (VariantNcs, VariantNcs) -> true,
+        (VariantRfc4122, VariantRfc4122) -> true,
+        (VariantMicrosoft, VariantMicrosoft) -> true,
+        (VariantFuture, VariantFuture) -> true,
+        _ -> false,
+    }
+}
+
+pub instance Show UuidVariant {
+    def show(v) = match v {
+        VariantNcs -> "NCS",
+        VariantRfc4122 -> "RFC4122",
+        VariantMicrosoft -> "Microsoft",
+        VariantFuture -> "Future",
+    }
+}
+
+pub instance Eq UuidError {
+    def eq(a, b) = match (a, b) {
+        (InvalidLength { expected: e1, actual: a1 }, InvalidLength { expected: e2, actual: a2 }) ->
+            e1 == e2 && a1 == a2,
+        (InvalidHexChar { position: p1, byte: b1 }, InvalidHexChar { position: p2, byte: b2 }) ->
+            p1 == p2 && b1 == b2,
+        (InvalidSeparator { position: p1, byte: b1 }, InvalidSeparator { position: p2, byte: b2 }) ->
+            p1 == p2 && b1 == b2,
+        (InvalidFormat { message: m1 }, InvalidFormat { message: m2 }) ->
+            m1 == m2,
+        (InvalidByteLength { actual: a1 }, InvalidByteLength { actual: a2 }) ->
+            a1 == a2,
+        (InvalidByteValue { index: i1, value: v1 }, InvalidByteValue { index: i2, value: v2 }) ->
+            i1 == i2 && v1 == v2,
+        _ -> false,
+    }
+}
+
+/// Format a `UuidError` into a human-readable diagnostic string.
+pub def formatUuidError(err: UuidError): String = match err {
+    InvalidLength { expected, actual } ->
+        "invalid UUID length: expected " + expected + ", got " + intToStr(actual),
+    InvalidHexChar { position, byte } ->
+        "invalid hex character (byte " + intToStr(byte) + ") at offset " + intToStr(position),
+    InvalidSeparator { position, byte } ->
+        "expected '-' separator at offset " + intToStr(position) + ", got byte " + intToStr(byte),
+    InvalidFormat { message } ->
+        "invalid UUID format: " + message,
+    InvalidByteLength { actual } ->
+        "invalid UUID byte array length: expected 16, got " + intToStr(actual),
+    InvalidByteValue { index, value } ->
+        "invalid UUID byte value " + intToStr(value) + " at index " + intToStr(index) + " (expected 0..255)",
+}
+
+pub instance Show UuidError {
+    def show(e) = formatUuidError(e)
+}
+
+// ============================================================================
+// Inspection (Version, Variant, v7 Timestamp)
+// ============================================================================
+
+/// Return the 4-bit UUID version nibble (`0..15`, e.g. `4` for v4, `7` for v7).
+pub def version(u: Uuid): Int =
+    i64ToInt((u.hi >>> 12) & intToI64(0xF))
+
+/// Return the `UuidVariant` encoded in octet 8 of `u` (RFC 9562 Section 4.1).
+pub def variant(u: Uuid): UuidVariant = {
+    let top3 = i64ToInt((u.lo >>> 61) & intToI64(0x7));
+    if (top3 < 4) VariantNcs
+    else if (top3 < 6) VariantRfc4122
+    else if (top3 == 6) VariantMicrosoft
+    else VariantFuture
+}
+
+/// Extract the 48-bit Unix millisecond timestamp from a UUID v7.
+/// Returns `None` if `u` is not version 7 or does not have the RFC 4122 variant.
+pub def timestampMs(u: Uuid): Option (Int64) =
+    if (version(u) == 7 && variant(u) == VariantRfc4122) Some(u.hi >>> 16)
+    else None
+
+// ============================================================================
+// Bitwise Helpers for Version & Variant
+// ============================================================================
+
+def setVersion(hi: Int64, ver: Int): Int64 = {
+    let mask = ~(intToI64(0xF000));
+    (hi & mask) | (intToI64(ver & 0xF) << 12)
+}
+
+def setVariantRfc4122(lo: Int64): Int64 = {
+    let cleared = (lo << 2) >>> 2;
+    cleared | (intToI64(1) << 63)
+}
+
+// ============================================================================
+// UUID v4 (Random — RFC 9562 Section 5.4)
+// ============================================================================
+
+/// Construct a UUID v4 from two 64-bit random integers, setting
+/// version = 4 and variant = RFC 4122 (`10xx`).
+pub def v4FromI64(hi: Int64, lo: Int64): Uuid =
+    MkUuid {
+        hi: setVersion(hi, 4),
+        lo: setVariantRfc4122(lo),
+    }
+
+/// Generate a UUID v4 deterministically from a `std.rand.Rng`, returning
+/// the new UUID and the updated RNG state.
+pub def v4WithRng(rng: Rng): (Uuid, Rng) = {
+    let (hi, r1) = nextI64(rng);
+    let (lo, r2) = nextI64(r1);
+    (v4FromI64(hi, lo), r2)
+}
+
+/// Generate a random UUID v4 using two independent 64-bit OS entropy draws
+/// via `std.rand.fromEntropy` (providing 122 bits of random payload).
+pub def v4(): Uuid = {
+    let (hi, _) = nextI64(fromEntropy());
+    let (lo, _) = nextI64(fromEntropy());
+    v4FromI64(hi, lo)
+}
+
+// ============================================================================
+// UUID v7 (Unix Epoch Time-Ordered — RFC 9562 Section 5.7 & Section 6.2)
+// ============================================================================
+
+/// Construct a UUID v7 from a 48-bit Unix millisecond timestamp (`tsMs`),
+/// a 12-bit sub-millisecond sequence / random value (`randA`), and a 62-bit
+/// random payload (`randB`).
+///
+/// Negative `tsMs` values are clamped to `0`; `tsMs` is masked to 48 bits,
+/// `randA` to 12 bits, and version = 7 / variant = RFC 4122 are enforced.
+pub def v7FromParts(tsMs: Int64, randA: Int, randB: Int64): Uuid = {
+    let clampedTs = if (tsMs < intToI64(0)) intToI64(0) else tsMs;
+    let hi = (clampedTs << 16) | (intToI64(7) << 12) | intToI64(randA & 0xFFF);
+    let lo = setVariantRfc4122(randB);
+    MkUuid { hi: hi, lo: lo }
+}
+
+/// Create a new monotonic `V7Generator` seeded from OS entropy.
+pub def v7GeneratorNew(): V7Generator =
+    v7GeneratorFromRng(fromEntropy())
+
+/// Create a deterministic monotonic `V7Generator` from an explicit `std.rand.Rng`.
+pub def v7GeneratorFromRng(rng: Rng): V7Generator =
+    MkV7Generator {
+        lastMs: cellNew(intToI64(-1)),
+        lastSeq: cellNew(0),
+        rng: cellNew(rng),
+    }
+
+/// Generate the next monotonic UUID v7 from `gen` using an explicit Unix
+/// millisecond timestamp `tsMs`.
+///
+/// Guarantees strict monotonic ordering even when called multiple times within
+/// the same millisecond or if the wall clock steps backward:
+/// - When `tsMs > lastMs`: uses `tsMs` and initializes the 12-bit counter with
+///   11 random bits (`0..2047`, leaving MSB 0 per RFC 9562 §6.2 for headroom).
+/// - When `tsMs <= lastMs`: increments the 12-bit counter within `lastMs`;
+///   if the counter overflows `4095`, advances `lastMs` by 1 ms and resets
+///   the counter to `0`.
+pub def v7NextAt(gen: V7Generator, tsMs: Int64): Uuid = {
+    let clampedTs = if (tsMs < intToI64(0)) intToI64(0) else tsMs;
+    let prevMs = cellGet(gen.lastMs);
+    let (randAWord, r1) = nextI64(cellGet(gen.rng));
+    let (randB, r2) = nextI64(r1);
+    cellSet(gen.rng, r2);
+
+    if (clampedTs > prevMs) {
+        // Fresh millisecond: seed 12-bit counter with MSB = 0 (11 random bits: 0..2047)
+        let seq = i64ToInt((randAWord >>> 53) & intToI64(0x7FF));
+        cellSet(gen.lastMs, clampedTs);
+        cellSet(gen.lastSeq, seq);
+        v7FromParts(clampedTs, seq, randB)
+    } else {
+        let nextSeq = cellGet(gen.lastSeq) + 1;
+        if (nextSeq <= 0xFFF) {
+            cellSet(gen.lastSeq, nextSeq);
+            v7FromParts(prevMs, nextSeq, randB)
+        } else {
+            let bumpedMs = prevMs + intToI64(1);
+            cellSet(gen.lastMs, bumpedMs);
+            cellSet(gen.lastSeq, 0);
+            v7FromParts(bumpedMs, 0, randB)
+        }
+    }
+}
+
+/// Generate the next monotonic UUID v7 from `gen` using `sys.time.nowMs()`.
+pub def v7Next(gen: V7Generator): Uuid =
+    v7NextAt(gen, nowMs())
+
+// Module-level default monotonic generator for `v7()`.
+def defaultV7Gen: V7Generator = v7GeneratorNew()
+
+/// Generate a monotonic UUID v7 using the current wall-clock time (`sys.time.nowMs()`)
+/// and the module's default monotonic generator.
+///
+/// For isolated or deterministic streams (e.g. tests or per-worker generators),
+/// create an explicit `V7Generator` with `v7GeneratorNew` / `v7GeneratorFromRng`.
+pub def v7(): Uuid =
+    v7Next(defaultV7Gen)
+
+// ============================================================================
+// Formatting (RFC 9562 Section 4)
+// ============================================================================
+
+def hexDigitLower(nibble: Int): Int =
+    if (nibble < 10) 48 + nibble else 87 + nibble
+
+def hexDigitUpper(nibble: Int): Int =
+    if (nibble < 10) 48 + nibble else 55 + nibble
+
+def pushHexByte(b: StringBuf, byteVal: Int, upper: Bool): Void = {
+    let hiNib = (byteVal >>> 4) & 0xF;
+    let loNib = byteVal & 0xF;
+    if (upper) {
+        bufPushByte(b, hexDigitUpper(hiNib));
+        bufPushByte(b, hexDigitUpper(loNib))
+    } else {
+        bufPushByte(b, hexDigitLower(hiNib));
+        bufPushByte(b, hexDigitLower(loNib))
+    }
+}
+
+def uuidByteAt(u: Uuid, idx: Int): Int =
+    if (idx < 8) {
+        let shift = (7 - idx) * 8;
+        i64ToInt((u.hi >>> shift) & intToI64(0xFF))
+    } else {
+        let shift = (15 - idx) * 8;
+        i64ToInt((u.lo >>> shift) & intToI64(0xFF))
+    }
+
+def formatHyphenated(u: Uuid, upper: Bool): String = {
+    let b = bufWithCap(36);
+    let i = cellNew(0);
+    while (cellGet(i) < 16) {
+        let idx = cellGet(i);
+        if (idx == 4 || idx == 6 || idx == 8 || idx == 10) {
+            bufPushByte(b, 45) // '-'
+        } else ();
+        pushHexByte(b, uuidByteAt(u, idx), upper);
+        cellSet(i, idx + 1)
+    };
+    bufToString(b)
+}
+
+/// Format `u` in canonical lowercase 8-4-4-4-12 hyphenated notation
+/// (e.g. `"550e8400-e29b-41d4-a716-446655440000"`).
+pub def toString(u: Uuid): String = formatHyphenated(u, false)
+
+/// Format `u` in uppercase 8-4-4-4-12 hyphenated notation
+/// (e.g. `"550E8400-E29B-41D4-A716-446655440000"`).
+pub def toUpperString(u: Uuid): String = formatHyphenated(u, true)
+
+/// Format `u` as a 32-character lowercase hexadecimal string without hyphens.
+pub def toSimpleHex(u: Uuid): String = {
+    let b = bufWithCap(32);
+    let i = cellNew(0);
+    while (cellGet(i) < 16) {
+        let idx = cellGet(i);
+        pushHexByte(b, uuidByteAt(u, idx), false);
+        cellSet(i, idx + 1)
+    };
+    bufToString(b)
+}
+
+/// Format `u` as a lowercase URN (`"urn:uuid:xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"`).
+pub def toUrn(u: Uuid): String = {
+    let b = bufWithCap(45);
+    bufPushStr(b, "urn:uuid:");
+    bufPushStr(b, toString(u));
+    bufToString(b)
+}
+
+/// Format `u` as a braced lowercase UUID (`"{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}"`).
+pub def toBraced(u: Uuid): String = {
+    let b = bufWithCap(38);
+    bufPushByte(b, 123); // '{'
+    bufPushStr(b, toString(u));
+    bufPushByte(b, 125); // '}'
+    bufToString(b)
+}
+
+// ============================================================================
+// Byte Array Conversion (16-Byte Big-Endian)
+// ============================================================================
+
+/// Encode `u` as a 16-element `MutArray Int` of unsigned byte values (`0..255`)
+/// in big-endian (network) byte order.
+pub def toBytes(u: Uuid): MutArray (Int) = {
+    let arr = arrayNew(16, 0);
+    let i = cellNew(0);
+    while (cellGet(i) < 16) {
+        let idx = cellGet(i);
+        arraySet(arr, idx, uuidByteAt(u, idx));
+        cellSet(i, idx + 1)
+    };
+    arr
+}
+
+/// Decode a `Uuid` from a 16-element `MutArray Int` of unsigned byte values (`0..255`)
+/// in big-endian (network) byte order.
+///
+/// Returns `Err(InvalidByteLength)` if `arrayLen(bytes) != 16`, or
+/// `Err(InvalidByteValue)` if any element is outside `0..255`.
+pub def fromBytes(bytes: MutArray (Int)): Result (Uuid)(UuidError) = {
+    let n = arrayLen(bytes);
+    if (n != 16) {
+        Err(InvalidByteLength { actual: n })
+    } else {
+        let hi = cellNew(intToI64(0));
+        let lo = cellNew(intToI64(0));
+        let badIdx = cellNew(-1);
+        let badVal = cellNew(0);
+        let i = cellNew(0);
+        while (cellGet(i) < 16 && cellGet(badIdx) < 0) {
+            let idx = cellGet(i);
+            let b = arrayGet(bytes, idx);
+            if (b < 0 || b > 255) {
+                cellSet(badIdx, idx);
+                cellSet(badVal, b)
+            } else {
+                if (idx < 8) {
+                    cellSet(hi, (cellGet(hi) << 8) | intToI64(b))
+                } else {
+                    cellSet(lo, (cellGet(lo) << 8) | intToI64(b))
+                }
+            };
+            cellSet(i, idx + 1)
+        };
+        if (cellGet(badIdx) >= 0) {
+            Err(InvalidByteValue { index: cellGet(badIdx), value: cellGet(badVal) })
+        } else {
+            Ok(MkUuid { hi: cellGet(hi), lo: cellGet(lo) })
+        }
+    }
+}
+
+// ============================================================================
+// Parsing (Strict RFC 9562 Parser)
+// ============================================================================
+
+def hexVal(b: Int): Int =
+    if (b >= 48 && b <= 57) b - 48 // '0'..'9'
+    else if (b >= 65 && b <= 70) b - 55 // 'A'..'F'
+    else if (b >= 97 && b <= 102) b - 87 // 'a'..'f'
+    else -1
+
+def asciiLower(b: Int): Int =
+    if (b >= 65 && b <= 90) b + 32 else b
+
+def hasUrnPrefix(s: String): Bool =
+    if (strLen(s) < 9) false
+    else {
+        // "urn:uuid:" case-insensitive
+        asciiLower(strByteAt(s, 0)) == 117 && // 'u'
+            asciiLower(strByteAt(s, 1)) == 114 && // 'r'
+            asciiLower(strByteAt(s, 2)) == 110 && // 'n'
+            strByteAt(s, 3) == 58 && // ':'
+            asciiLower(strByteAt(s, 4)) == 117 && // 'u'
+            asciiLower(strByteAt(s, 5)) == 117 && // 'u'
+            asciiLower(strByteAt(s, 6)) == 105 && // 'i'
+            asciiLower(strByteAt(s, 7)) == 100 && // 'd'
+            strByteAt(s, 8) == 58 // ':'
+    }
+
+def parseHex32At(s: String, start: Int): Result (Uuid)(UuidError) = {
+    let hi = cellNew(intToI64(0));
+    let lo = cellNew(intToI64(0));
+    let badPos = cellNew(-1);
+    let badByte = cellNew(0);
+    let i = cellNew(0);
+    while (cellGet(i) < 32 && cellGet(badPos) < 0) {
+        let idx = cellGet(i);
+        let pos = start + idx;
+        let ch = strByteAt(s, pos);
+        let hv = hexVal(ch);
+        if (hv < 0) {
+            cellSet(badPos, pos);
+            cellSet(badByte, ch)
+        } else {
+            if (idx < 16) {
+                cellSet(hi, (cellGet(hi) << 4) | intToI64(hv))
+            } else {
+                cellSet(lo, (cellGet(lo) << 4) | intToI64(hv))
+            }
+        };
+        cellSet(i, idx + 1)
+    };
+    if (cellGet(badPos) >= 0) {
+        Err(InvalidHexChar { position: cellGet(badPos), byte: cellGet(badByte) })
+    } else {
+        Ok(MkUuid { hi: cellGet(hi), lo: cellGet(lo) })
+    }
+}
+
+def parseHyphenated36At(s: String, start: Int): Result (Uuid)(UuidError) = {
+    let hi = cellNew(intToI64(0));
+    let lo = cellNew(intToI64(0));
+    let hexCount = cellNew(0);
+    let errKind = cellNew(0); // 0 = ok, 1 = bad sep, 2 = bad hex
+    let badPos = cellNew(0);
+    let badByte = cellNew(0);
+    let i = cellNew(0);
+    while (cellGet(i) < 36 && cellGet(errKind) == 0) {
+        let idx = cellGet(i);
+        let pos = start + idx;
+        let ch = strByteAt(s, pos);
+        if (idx == 8 || idx == 13 || idx == 18 || idx == 23) {
+            if (ch != 45) {
+                cellSet(errKind, 1);
+                cellSet(badPos, pos);
+                cellSet(badByte, ch)
+            } else ()
+        } else {
+            let hv = hexVal(ch);
+            if (hv < 0) {
+                cellSet(errKind, 2);
+                cellSet(badPos, pos);
+                cellSet(badByte, ch)
+            } else {
+                let hc = cellGet(hexCount);
+                if (hc < 16) {
+                    cellSet(hi, (cellGet(hi) << 4) | intToI64(hv))
+                } else {
+                    cellSet(lo, (cellGet(lo) << 4) | intToI64(hv))
+                };
+                cellSet(hexCount, hc + 1)
+            }
+        };
+        cellSet(i, idx + 1)
+    };
+    let ek = cellGet(errKind);
+    if (ek == 1) {
+        Err(InvalidSeparator { position: cellGet(badPos), byte: cellGet(badByte) })
+    } else if (ek == 2) {
+        Err(InvalidHexChar { position: cellGet(badPos), byte: cellGet(badByte) })
+    } else {
+        Ok(MkUuid { hi: cellGet(hi), lo: cellGet(lo) })
+    }
+}
+
+/// Parse a UUID from a string, returning `Result Uuid UuidError`.
+///
+/// Supported formats (case-insensitive hexadecimal):
+/// - Canonical 36-character hyphenated: `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`
+/// - Simple 32-character hex without hyphens: `xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`
+/// - Braced 38-character form: `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`
+/// - URN 45-character form: `urn:uuid:xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`
+///   (prefix `urn:uuid:` is matched case-insensitively)
+///
+/// Leading/trailing whitespace and malformed separators are strictly rejected.
+pub def parseUuid(s: String): Result (Uuid)(UuidError) = {
+    let n = strLen(s);
+    if (n == 36) {
+        parseHyphenated36At(s, 0)
+    } else if (n == 32) {
+        parseHex32At(s, 0)
+    } else if (n == 38) {
+        if (strByteAt(s, 0) == 123 && strByteAt(s, 37) == 125) {
+            parseHyphenated36At(s, 1)
+        } else {
+            Err(InvalidFormat { message: "38-character UUID must be wrapped in '{' and '}'" })
+        }
+    } else if (n == 45) {
+        if (hasUrnPrefix(s)) {
+            parseHyphenated36At(s, 9)
+        } else {
+            Err(InvalidFormat { message: "45-character UUID must start with 'urn:uuid:'" })
+        }
+    } else {
+        Err(InvalidLength { expected: "32, 36, 38 (braced), or 45 (urn:uuid:)", actual: n })
+    }
+}

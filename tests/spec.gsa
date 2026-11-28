@@ -1,0 +1,316 @@
+use uuid.{
+    Uuid, UuidVariant, UuidError, V7Generator,
+    VariantNcs, VariantRfc4122, VariantMicrosoft, VariantFuture,
+    InvalidLength, InvalidHexChar, InvalidSeparator, InvalidFormat,
+    InvalidByteLength, InvalidByteValue,
+    Show, show,
+    nilUuid, maxUuid, fromParts, uuidHi, uuidLo, isNil, isMax, compareUuid,
+    version, variant, timestampMs,
+    v4FromI64, v4WithRng, v4,
+    v7FromParts, v7GeneratorNew, v7GeneratorFromRng, v7NextAt, v7Next, v7,
+    toString, toUpperString, toSimpleHex, toUrn, toBraced,
+    toBytes, fromBytes, parseUuid, formatUuidError
+}
+use std.option.{Some, None}
+use std.result.{Ok, Err}
+use std.rand.{fromIntSeed}
+use std.str.{intToStr, i64ToStr}
+use std.codec.{encode, VStr}
+use sys.time.{nowMs}
+use sys.io.{eprintLn}
+use sys.proc.{exit}
+
+def assertEqStr(name: String, expected: String, actual: String): Void =
+    if (expected != actual) {
+        eprintLn("FAIL [" + name + "]: expected '" + expected + "', got '" + actual + "'");
+        exit(1)
+    } else ()
+
+def assertEqInt(name: String, expected: Int, actual: Int): Void =
+    if (expected != actual) {
+        eprintLn("FAIL [" + name + "]: expected " + intToStr(expected) + ", got " + intToStr(actual));
+        exit(1)
+    } else ()
+
+def assertEqI64(name: String, expected: Int64, actual: Int64): Void =
+    if (expected != actual) {
+        eprintLn("FAIL [" + name + "]: expected " + i64ToStr(expected) + ", got " + i64ToStr(actual));
+        exit(1)
+    } else ()
+
+def assertTrue(name: String, cond: Bool): Void =
+    if (!cond) {
+        eprintLn("FAIL [" + name + "]: expected true");
+        exit(1)
+    } else ()
+
+def mustParse(name: String, s: String): Uuid = match parseUuid(s) {
+    Ok(u) -> u,
+    Err(e) -> {
+        eprintLn("FAIL [" + name + "]: unexpected parse error: " + formatUuidError(e));
+        exit(1);
+        nilUuid
+    },
+}
+
+def main(): Void = {
+    // 1. Nil & Max UUID constants and predicates
+    assertTrue("nil_is_nil", isNil(nilUuid));
+    assertTrue("nil_not_max", !isMax(nilUuid));
+    assertTrue("max_is_max", isMax(maxUuid));
+    assertTrue("max_not_nil", !isNil(maxUuid));
+    assertEqStr("nil_str", "00000000-0000-0000-0000-000000000000", toString(nilUuid));
+    assertEqStr("max_str", "ffffffff-ffff-ffff-ffff-ffffffffffff", toString(maxUuid));
+    assertEqStr("max_upper", "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF", toUpperString(maxUuid));
+    assertEqStr("nil_simple", "00000000000000000000000000000000", toSimpleHex(nilUuid));
+    assertEqStr("max_urn", "urn:uuid:ffffffff-ffff-ffff-ffff-ffffffffffff", toUrn(maxUuid));
+    assertEqStr("nil_braced", "{00000000-0000-0000-0000-000000000000}", toBraced(nilUuid));
+    assertEqInt("nil_ver", 0, version(nilUuid));
+    assertEqInt("max_ver", 15, version(maxUuid));
+    assertTrue("nil_variant_ncs", variant(nilUuid) == VariantNcs);
+    assertTrue("max_variant_future", variant(maxUuid) == VariantFuture);
+
+    // 2. Eq, Ord (unsigned 128-bit ordering!), Show, Encode
+    assertTrue("eq_nil", nilUuid == nilUuid);
+    assertTrue("neq_nil_max", nilUuid != maxUuid);
+    // Critical unsigned check: maxUuid has hi = -1, lo = -1 in signed Int64,
+    // so unsigned ordering MUST put nilUuid < maxUuid!
+    assertTrue("ord_nil_lt_max", nilUuid < maxUuid);
+    assertTrue("ord_max_gt_nil", maxUuid > nilUuid);
+    assertEqInt("cmp_nil_max", -1, compareUuid(nilUuid, maxUuid));
+    assertEqInt("cmp_max_nil", 1, compareUuid(maxUuid, nilUuid));
+    assertEqInt("cmp_eq", 0, compareUuid(maxUuid, maxUuid));
+
+    // Unsigned boundary check around bit 63 on both hi and lo
+    let u7f = mustParse("u7f", "7fffffff-ffff-ffff-7fff-ffffffffffff");
+    let u80 = mustParse("u80", "80000000-0000-0000-0000-000000000000");
+    assertTrue("ord_hi_sign_boundary", u7f < u80);
+    let lo7f = mustParse("lo7f", "00000000-0000-0000-7fff-ffffffffffff");
+    let lo80 = mustParse("lo80", "00000000-0000-0000-8000-000000000000");
+    assertTrue("ord_lo_sign_boundary", lo7f < lo80);
+
+    // Show & Encode concepts
+    assertEqStr("show_uuid", "00000000-0000-0000-0000-000000000000", show(nilUuid));
+    assertEqStr("show_variant", "RFC4122", show(VariantRfc4122));
+    assertTrue("encode_uuid", match encode(nilUuid) {
+        VStr(s) -> s == "00000000-0000-0000-0000-000000000000",
+        _ -> false,
+    });
+
+    // 3. UUID v4: bit layout, determinism with Rng, and OS entropy generation
+    let v4AllZero = v4FromI64(intToI64(0), intToI64(0));
+    assertEqStr("v4_zero_bits", "00000000-0000-4000-8000-000000000000", toString(v4AllZero));
+    assertEqInt("v4_zero_ver", 4, version(v4AllZero));
+    assertTrue("v4_zero_var", variant(v4AllZero) == VariantRfc4122);
+    assertTrue("v4_zero_ts_none", match timestampMs(v4AllZero) { None -> true, Some(_) -> false });
+
+    let v4AllOnes = v4FromI64(intToI64(-1), intToI64(-1));
+    assertEqStr("v4_ones_bits", "ffffffff-ffff-4fff-bfff-ffffffffffff", toString(v4AllOnes));
+    assertEqInt("v4_ones_ver", 4, version(v4AllOnes));
+    assertTrue("v4_ones_var", variant(v4AllOnes) == VariantRfc4122);
+
+    let (detA, rng1) = v4WithRng(fromIntSeed(42));
+    let (detB, _) = v4WithRng(fromIntSeed(42));
+    let (detC, _) = v4WithRng(rng1);
+    assertTrue("v4_rng_deterministic", detA == detB);
+    assertTrue("v4_rng_advances", detA != detC);
+    assertEqInt("v4_rng_ver", 4, version(detA));
+    assertTrue("v4_rng_var", variant(detA) == VariantRfc4122);
+
+    // Generate 64 OS-entropy v4 UUIDs and verify version, variant, and uniqueness
+    let v4Arr = arrayNew(64, nilUuid);
+    let i4 = cellNew(0);
+    while (cellGet(i4) < 64) {
+        let idx = cellGet(i4);
+        let u = v4();
+        assertEqInt("v4_ver", 4, version(u));
+        assertTrue("v4_var", variant(u) == VariantRfc4122);
+        assertTrue("v4_not_nil", !isNil(u));
+        assertTrue("v4_gt_nil", nilUuid < u);
+        assertTrue("v4_lt_max", u < maxUuid);
+        let j = cellNew(0);
+        while (cellGet(j) < idx) {
+            assertTrue("v4_unique", arrayGet(v4Arr, cellGet(j)) != u);
+            cellSet(j, cellGet(j) + 1)
+        };
+        arraySet(v4Arr, idx, u);
+        cellSet(i4, idx + 1)
+    };
+
+    // 4. UUID v7: RFC 9562 Appendix A.6 test vector
+    let rfcV7 = mustParse("rfc_v7", "017F22E2-79B0-7CC3-98C4-DC0C0C07398F");
+    assertEqStr("rfc_v7_canon", "017f22e2-79b0-7cc3-98c4-dc0c0c07398f", toString(rfcV7));
+    assertEqInt("rfc_v7_ver", 7, version(rfcV7));
+    assertTrue("rfc_v7_var", variant(rfcV7) == VariantRfc4122);
+    // 0x017F22E279B0 = 1645557742000 ms (2022-02-22T19:22:22.000Z)
+    let expectedRfcTs = (intToI64(0x017F22E2) << 16) | intToI64(0x79B0);
+    match timestampMs(rfcV7) {
+        Some(ts) -> assertEqI64("rfc_v7_ts", expectedRfcTs, ts),
+        None -> { eprintLn("FAIL [rfc_v7_ts]: expected Some"); exit(1) },
+    };
+
+    // Verify v7FromParts round-trip
+    let builtV7 = v7FromParts(expectedRfcTs, 0xCC3, intToI64(0));
+    assertEqInt("built_v7_ver", 7, version(builtV7));
+    assertTrue("built_v7_var", variant(builtV7) == VariantRfc4122);
+    match timestampMs(builtV7) {
+        Some(ts) -> assertEqI64("built_v7_ts", expectedRfcTs, ts),
+        None -> { eprintLn("FAIL [built_v7_ts]: expected Some"); exit(1) },
+    };
+
+    // 5. UUID v7: same-millisecond monotonic ordering + 12-bit counter rollover (> 4096)
+    let gen = v7GeneratorFromRng(fromIntSeed(12345));
+    let fixedTs = expectedRfcTs;
+    let prev = cellNew(v7NextAt(gen, fixedTs));
+    assertEqInt("v7_fixed_0_ver", 7, version(cellGet(prev)));
+    assertTrue("v7_fixed_0_var", variant(cellGet(prev)) == VariantRfc4122);
+    let k = cellNew(1);
+    while (cellGet(k) < 4500) {
+        let cur = v7NextAt(gen, fixedTs);
+        assertEqInt("v7_mono_ver", 7, version(cur));
+        assertTrue("v7_mono_var", variant(cur) == VariantRfc4122);
+        assertTrue("v7_mono_strict_lt", cellGet(prev) < cur);
+        assertTrue("v7_mono_str_lt", toString(cellGet(prev)) < toString(cur));
+        cellSet(prev, cur);
+        cellSet(k, cellGet(k) + 1)
+    };
+    // After 4500 calls at fixedTs, timestamp must have rolled forward by at least 1 ms
+    match timestampMs(cellGet(prev)) {
+        Some(ts) -> assertTrue("v7_rollover_ts_advanced", ts > fixedTs),
+        None -> { eprintLn("FAIL [v7_rollover_ts]: expected Some"); exit(1) },
+    };
+
+    // 6. UUID v7: clock rollback protection
+    let afterRollback = v7NextAt(gen, fixedTs - intToI64(10000));
+    assertTrue("v7_rollback_strict_lt", cellGet(prev) < afterRollback);
+    assertEqInt("v7_rollback_ver", 7, version(afterRollback));
+    assertTrue("v7_rollback_var", variant(afterRollback) == VariantRfc4122);
+
+    // 7. UUID v7: real wall-clock `v7()` tight-loop monotonicity
+    let tBefore = nowMs();
+    let prevReal = cellNew(v7());
+    assertEqInt("v7_real_0_ver", 7, version(cellGet(prevReal)));
+    assertTrue("v7_real_0_var", variant(cellGet(prevReal)) == VariantRfc4122);
+    let m = cellNew(1);
+    while (cellGet(m) < 200) {
+        let cur = v7();
+        assertEqInt("v7_real_ver", 7, version(cur));
+        assertTrue("v7_real_var", variant(cur) == VariantRfc4122);
+        assertTrue("v7_real_strict_lt", cellGet(prevReal) < cur);
+        cellSet(prevReal, cur);
+        cellSet(m, cellGet(m) + 1)
+    };
+    let tAfter = nowMs();
+    match timestampMs(cellGet(prevReal)) {
+        Some(ts) -> {
+            assertTrue("v7_real_ts_ge_start", ts >= tBefore);
+            assertTrue("v7_real_ts_reasonable", ts <= tAfter + intToI64(5000))
+        },
+        None -> { eprintLn("FAIL [v7_real_ts]: expected Some"); exit(1) },
+    };
+
+    // 8. Parsing & formatting round-trips (hyphenated, simple hex, braced, URN, case-insensitive)
+    let sample = mustParse("sample_lower", "550e8400-e29b-41d4-a716-446655440000");
+    assertEqStr("sample_to_str", "550e8400-e29b-41d4-a716-446655440000", toString(sample));
+    assertEqStr("sample_to_upper", "550E8400-E29B-41D4-A716-446655440000", toUpperString(sample));
+    assertEqStr("sample_to_simple", "550e8400e29b41d4a716446655440000", toSimpleHex(sample));
+    assertEqStr("sample_to_urn", "urn:uuid:550e8400-e29b-41d4-a716-446655440000", toUrn(sample));
+    assertEqStr("sample_to_braced", "{550e8400-e29b-41d4-a716-446655440000}", toBraced(sample));
+    assertEqInt("sample_ver", 4, version(sample));
+    assertTrue("sample_var", variant(sample) == VariantRfc4122);
+
+    assertTrue("rt_upper", mustParse("rt_upper", toUpperString(sample)) == sample);
+    assertTrue("rt_simple", mustParse("rt_simple", toSimpleHex(sample)) == sample);
+    assertTrue("rt_simple_upper", mustParse("rt_simple_upper", "550E8400E29B41D4A716446655440000") == sample);
+    assertTrue("rt_urn", mustParse("rt_urn", toUrn(sample)) == sample);
+    assertTrue("rt_urn_upper", mustParse("rt_urn_upper", "URN:UUID:550E8400-E29B-41D4-A716-446655440000") == sample);
+    assertTrue("rt_braced", mustParse("rt_braced", toBraced(sample)) == sample);
+    assertTrue("rt_parts", fromParts(uuidHi(sample), uuidLo(sample)) == sample);
+
+    // 9. Byte array round-trip and exact big-endian byte layout
+    let bytes = toBytes(sample);
+    assertEqInt("bytes_len", 16, arrayLen(bytes));
+    assertEqInt("byte_0", 0x55, arrayGet(bytes, 0));
+    assertEqInt("byte_1", 0x0e, arrayGet(bytes, 1));
+    assertEqInt("byte_2", 0x84, arrayGet(bytes, 2));
+    assertEqInt("byte_3", 0x00, arrayGet(bytes, 3));
+    assertEqInt("byte_6", 0x41, arrayGet(bytes, 6));
+    assertEqInt("byte_8", 0xa7, arrayGet(bytes, 8));
+    assertEqInt("byte_15", 0x00, arrayGet(bytes, 15));
+    match fromBytes(bytes) {
+        Ok(u) -> assertTrue("bytes_rt", u == sample),
+        Err(e) -> { eprintLn("FAIL [bytes_rt]: " + formatUuidError(e)); exit(1) },
+    };
+
+    // Invalid byte arrays
+    assertTrue("bad_bytes_short", match fromBytes(arrayNew(15, 0)) {
+        Err(InvalidByteLength { actual: 15 }) -> true,
+        _ -> false,
+    });
+    assertTrue("bad_bytes_long", match fromBytes(arrayNew(17, 0)) {
+        Err(InvalidByteLength { actual: 17 }) -> true,
+        _ -> false,
+    });
+    let badValArr = arrayNew(16, 0);
+    arraySet(badValArr, 5, 256);
+    assertTrue("bad_bytes_gt255", match fromBytes(badValArr) {
+        Err(InvalidByteValue { index: 5, value: 256 }) -> true,
+        _ -> false,
+    });
+    let negValArr = arrayNew(16, 0);
+    arraySet(negValArr, 12, -1);
+    assertTrue("bad_bytes_neg", match fromBytes(negValArr) {
+        Err(InvalidByteValue { index: 12, value: -1 }) -> true,
+        _ -> false,
+    });
+
+    // 10. Malformed string rejection (strict UuidError variants)
+    assertTrue("err_empty", match parseUuid("") {
+        Err(InvalidLength { expected: _, actual: 0 }) -> true,
+        _ -> false,
+    });
+    assertTrue("err_short", match parseUuid("550e8400-e29b-41d4-a716-44665544000") {
+        Err(InvalidLength { expected: _, actual: 35 }) -> true,
+        _ -> false,
+    });
+    assertTrue("err_trailing_space", match parseUuid("550e8400-e29b-41d4-a716-446655440000 ") {
+        Err(InvalidLength { expected: _, actual: 37 }) -> true,
+        _ -> false,
+    });
+    assertTrue("err_non_hex_36", match parseUuid("550e8400-e29b-41d4-a716-44665544000g") {
+        Err(InvalidHexChar { position: 35, byte: 103 }) -> true,
+        _ -> false,
+    });
+    assertTrue("err_non_hex_32", match parseUuid("550e8400e29b41d4a71644665544000Z") {
+        Err(InvalidHexChar { position: 31, byte: 90 }) -> true,
+        _ -> false,
+    });
+    assertTrue("err_bad_sep_underscore", match parseUuid("550e8400_e29b-41d4-a716-446655440000") {
+        Err(InvalidSeparator { position: 8, byte: 95 }) -> true,
+        _ -> false,
+    });
+    assertTrue("err_misplaced_hyphen", match parseUuid("550e840-0e29b-41d4-a716-446655440000") {
+        Err(InvalidHexChar { position: 7, byte: 45 }) -> true,
+        _ -> false,
+    });
+    assertTrue("err_bad_braces", match parseUuid("[550e8400-e29b-41d4-a716-446655440000]") {
+        Err(InvalidFormat { message: _ }) -> true,
+        _ -> false,
+    });
+    assertTrue("err_bad_urn_prefix", match parseUuid("urn:guid:550e8400-e29b-41d4-a716-446655440000") {
+        Err(InvalidFormat { message: _ }) -> true,
+        _ -> false,
+    });
+    assertTrue("err_urn_bad_hex", match parseUuid("urn:uuid:550e8400-e29b-41d4-a716-44665544000!") {
+        Err(InvalidHexChar { position: 44, byte: 33 }) -> true,
+        _ -> false,
+    });
+
+    // Verify all 4 variant classifications
+    assertTrue("var_ncs", variant(mustParse("v_ncs", "00000000-0000-0000-0000-000000000000")) == VariantNcs);
+    assertTrue("var_rfc", variant(mustParse("v_rfc", "00000000-0000-0000-8000-000000000000")) == VariantRfc4122);
+    assertTrue("var_ms", variant(mustParse("v_ms", "00000000-0000-0000-c000-000000000000")) == VariantMicrosoft);
+    assertTrue("var_fut", variant(mustParse("v_fut", "00000000-0000-0000-e000-000000000000")) == VariantFuture);
+
+    printLn("uuid.gsa: all tests passed!")
+}
