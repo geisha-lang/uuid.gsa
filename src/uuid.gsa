@@ -284,8 +284,18 @@ def rawEntropyI64(): Int64 = match fromEntropy() {
     Rng(s) -> s,
 }
 
-// 0 = unprobed, 1 = non-stub (default generators enabled), -1 = deterministic stub
-def entropyStateCache: Cell (Int) = cellNew(0)
+def probeDefaultEntropy(): Bool = {
+    let s1 = rawEntropyI64();
+    let s2 = rawEntropyI64();
+    let s3 = rawEntropyI64();
+    let d1 = s2 - s1;
+    let d2 = s3 - s2;
+    d1 != d2
+}
+
+// Evaluated once at module initialization; immutable `Bool` keeps
+// `supportsDefaultEntropy`, `v4`, and `v7GeneratorNew` `Send`-safe.
+def defaultEntropySupported: Bool = probeDefaultEntropy()
 
 /// Return `true` if `std.rand.fromEntropy()` is NOT a deterministic
 /// constant-step / constant-value stub, meaning default `v4()`, `v7()`, and
@@ -302,25 +312,7 @@ def entropyStateCache: Cell (Int) = cellNew(0)
 /// Geisha's C runtime falls back to a monotonic-clock + PID mix whose consecutive
 /// deltas are non-constant; `supportsDefaultEntropy()` will still return `true`
 /// in that degraded Native fallback case.
-pub def supportsDefaultEntropy(): Bool = {
-    let cached = cellGet(entropyStateCache);
-    if (cached > 0) true
-    else if (cached < 0) false
-    else {
-        let s1 = rawEntropyI64();
-        let s2 = rawEntropyI64();
-        let s3 = rawEntropyI64();
-        let d1 = s2 - s1;
-        let d2 = s3 - s2;
-        if (d1 != d2) {
-            cellSet(entropyStateCache, 1);
-            true
-        } else {
-            cellSet(entropyStateCache, -1);
-            false
-        }
-    }
-}
+pub def supportsDefaultEntropy(): Bool = defaultEntropySupported
 
 // ============================================================================
 // UUID v4 (Random — RFC 9562 Section 5.4)

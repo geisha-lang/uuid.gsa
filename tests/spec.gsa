@@ -16,6 +16,7 @@ use std.result.{Ok, Err}
 use std.rand.{fromIntSeed}
 use std.str.{intToStr, i64ToStr}
 use std.codec.{encode, VStr}
+use std.task.{spawn, await}
 use sys.env.{argCount, argAt}
 use sys.time.{nowMs}
 use sys.io.{eprintLn}
@@ -165,7 +166,36 @@ def main(): Void = {
             };
             arraySet(v4Arr, idx, u);
             cellSet(i4, idx + 1)
-        }
+        };
+        // Send concurrency check: `supportsDefaultEntropy`, `v4`, and `v7GeneratorNew`
+        // must be callable inside `std.task.spawn` without capturing non-`Send` state.
+        let tEnt = spawn(() -> supportsDefaultEntropy());
+        assertTrue("spawn_supports_default_entropy", await(tEnt));
+        let tV4A = spawn(() -> v4());
+        let tV4B = spawn(() -> v4());
+        let spawnedA = match await(tV4A) {
+            Ok(id) -> id,
+            Err(e) -> { eprintLn("FAIL [spawn_v4_a]: " + formatUuidError(e)); exit(1); nilUuid },
+        };
+        let spawnedB = match await(tV4B) {
+            Ok(id) -> id,
+            Err(e) -> { eprintLn("FAIL [spawn_v4_b]: " + formatUuidError(e)); exit(1); nilUuid },
+        };
+        assertEqInt("spawn_v4_a_ver", 4, version(spawnedA));
+        assertTrue("spawn_v4_a_var", variant(spawnedA) == VariantRfc4122);
+        assertEqInt("spawn_v4_b_ver", 4, version(spawnedB));
+        assertTrue("spawn_v4_b_var", variant(spawnedB) == VariantRfc4122);
+        assertTrue("spawn_v4_distinct", spawnedA != spawnedB);
+        let tV7 = spawn(() -> match v7GeneratorNew() {
+            Ok(g) -> v7Next(g),
+            Err(e) -> Err(e),
+        });
+        let spawnedV7 = match await(tV7) {
+            Ok(id) -> id,
+            Err(e) -> { eprintLn("FAIL [spawn_v7]: " + formatUuidError(e)); exit(1); nilUuid },
+        };
+        assertEqInt("spawn_v7_ver", 7, version(spawnedV7));
+        assertTrue("spawn_v7_var", variant(spawnedV7) == VariantRfc4122)
     };
 
     // 4. UUID v7: RFC 9562 Appendix A.6 test vector
