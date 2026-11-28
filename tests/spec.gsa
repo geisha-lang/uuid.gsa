@@ -5,7 +5,7 @@ use uuid.{
     InvalidByteLength, InvalidByteValue, TimestampExhausted, EntropyUnavailable,
     Show, show,
     nilUuid, maxUuid, maxV7TimestampMs, fromParts, uuidHi, uuidLo, isNil, isMax, compareUuid,
-    version, variant, timestampMs, hasSystemEntropy,
+    version, variant, timestampMs, supportsDefaultEntropy,
     v4FromI64, v4WithRng, v4,
     v7FromParts, v7GeneratorNew, v7GeneratorFromRng, v7NextAt, v7Next, v7,
     toString, toUpperString, toSimpleHex, toUrn, toBraced,
@@ -127,10 +127,10 @@ def main(): Void = {
     assertEqInt("v4_rng_ver", 4, version(detA));
     assertTrue("v4_rng_var", variant(detA) == VariantRfc4122);
 
-    // Generate 64 OS-entropy v4 UUIDs on entropy-capable targets, or verify fail-closed on JS/Wasm
+    // Generate 64 OS-entropy v4 UUIDs on entropy-capable targets, or verify fail-closed on deterministic stub runtimes
     let expectNoEntropy = argCount() > 1 && argAt(1) == "--expect-no-entropy";
     if (expectNoEntropy) {
-        assertTrue("js_no_system_entropy", !hasSystemEntropy());
+        assertTrue("js_no_default_entropy", !supportsDefaultEntropy());
         assertTrue("js_v4_fail_closed", match v4() {
             Err(EntropyUnavailable) -> true,
             _ -> false,
@@ -144,7 +144,7 @@ def main(): Void = {
             _ -> false,
         })
     } else {
-        assertTrue("native_has_system_entropy", hasSystemEntropy());
+        assertTrue("native_supports_default_entropy", supportsDefaultEntropy());
         let v4Arr = arrayNew(64, nilUuid);
         let i4 = cellNew(0);
         while (cellGet(i4) < 64) {
