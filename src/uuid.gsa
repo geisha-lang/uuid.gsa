@@ -2,9 +2,11 @@
 //
 // Provides:
 // - `Uuid` immutable 128-bit value type (`Eq`, `Ord`, `Show`, `std.codec.Encode`)
-// - UUID v4 generation backed by OS entropy (`std.rand.fromEntropy`) or deterministic `Rng`
+// - UUID v4 generation backed by `std.rand.fromEntropy` (OS CSPRNG on Native; see
+//   `v4` docs regarding Geisha v0.3.0 JS target) or deterministic `Rng`
 // - UUID v7 generation backed by `sys.time.nowMs` (48-bit Unix ms timestamp) with
-//   RFC 9562 §6.2 monotonic 12-bit sub-millisecond counter & clock-rollback protection
+//   RFC 9562 §6.2 monotonic 12-bit sub-millisecond counter, clock-rollback protection,
+//   and explicit `Err(TimestampExhausted)` at the 48-bit ceiling (`281474976710655` ms)
 // - Nil (`00000000-...`) and Max (`ffffffff-...`) UUID constants
 // - Strict parsing (`parseUuid`) supporting canonical 36-char hyphenated, 32-char simple hex,
 //   braced `{...}`, and `urn:uuid:` (case-insensitive) formats with typed `UuidError`
@@ -17,6 +19,8 @@ use std.buf.{StringBuf, bufWithCap, bufPushByte, bufPushStr, bufToString}
 use std.rand.{Rng, fromEntropy, nextI64}
 use std.str.{intToStr}
 use std.codec.{Encode, Value, strVal}
+use sys.io.{eprintLn}
+use sys.proc.{exit}
 use sys.time.{nowMs}
 
 // ============================================================================
@@ -75,6 +79,10 @@ pub data UuidError {
         index: Int,
         value: Int,
     },
+    /// UUID v7 48-bit Unix millisecond timestamp (`281474976710655` ms) and
+    /// 12-bit sub-millisecond counter (`4095`) are exhausted, or the supplied
+    /// timestamp exceeds the 48-bit maximum.
+    TimestampExhausted,
 }
 
 /// Display conversion concept for human-readable string rendering.
@@ -102,6 +110,10 @@ pub def nilUuid: Uuid = MkUuid { hi: intToI64(0), lo: intToI64(0) }
 
 /// The Max UUID (`ffffffff-ffff-ffff-ffff-ffffffffffff`, RFC 9562 Section 5.10).
 pub def maxUuid: Uuid = MkUuid { hi: intToI64(-1), lo: intToI64(-1) }
+
+/// Maximum representable 48-bit unsigned Unix millisecond timestamp in UUID v7
+/// (`2^48 - 1 = 281474976710655` ms, year 10889 CE).
+pub def maxV7TimestampMs: Int64 = (intToI64(1) << 48) - intToI64(1)
 
 /// Construct a `Uuid` directly from its upper 64 bits (`hi`, bytes 0..7)
 /// and lower 64 bits (`lo`, bytes 8..15).
@@ -188,6 +200,7 @@ pub instance Eq UuidError {
             a1 == a2,
         (InvalidByteValue { index: i1, value: v1 }, InvalidByteValue { index: i2, value: v2 }) ->
             i1 == i2 && v1 == v2,
+        (TimestampExhausted, TimestampExhausted) -> true,
         _ -> false,
     }
 }
@@ -206,6 +219,8 @@ pub def formatUuidError(err: UuidError): String = match err {
         "invalid UUID byte array length: expected 16, got " + intToStr(actual),
     InvalidByteValue { index, value } ->
         "invalid UUID byte value " + intToStr(value) + " at index " + intToStr(index) + " (expected 0..255)",
+    TimestampExhausted ->
+        "UUID v7 48-bit timestamp/sequence space exhausted (max 281474976710655 ms, seq 4095)",
 }
 
 pub instance Show UuidError {
@@ -269,8 +284,16 @@ pub def v4WithRng(rng: Rng): (Uuid, Rng) = {
     (v4FromI64(hi, lo), r2)
 }
 
-/// Generate a random UUID v4 using two independent 64-bit OS entropy draws
-/// via `std.rand.fromEntropy` (providing 122 bits of random payload).
+/// Generate a random UUID v4 using two independent calls to `std.rand.fromEntropy`
+/// (providing 122 random payload bits with version = 4 and variant = RFC 4122).
+///
+/// Platform note:
+/// - **Native targets**: `std.rand.fromEntropy` reads OS cryptographic randomness
+///   (`arc4random_buf` on macOS/BSD, `/dev/urandom` on Linux, `BCryptGenRandom` on Windows).
+/// - **JS target (Geisha v0.3.0)**: `std.rand.fromEntropy` currently uses a
+///   deterministic runtime counter initialized from a fixed constant, so independent
+///   JS processes start from the same sequence. For cryptographic randomness on JS,
+///   inject host entropy via `v4FromI64` or `v4WithRng`.
 pub def v4(): Uuid = {
     let (hi, _) = nextI64(fromEntropy());
     let (lo, _) = nextI64(fromEntropy());
@@ -285,16 +308,24 @@ pub def v4(): Uuid = {
 /// a 12-bit sub-millisecond sequence / random value (`randA`), and a 62-bit
 /// random payload (`randB`).
 ///
-/// Negative `tsMs` values are clamped to `0`; `tsMs` is masked to 48 bits,
-/// `randA` to 12 bits, and version = 7 / variant = RFC 4122 are enforced.
+/// `tsMs` is clamped to `[0, maxV7TimestampMs]` (`0..281474976710655`) so it
+/// never silently wraps around to `0`; `randA` is masked to 12 bits, and
+/// version = 7 / variant = RFC 4122 are enforced.
 pub def v7FromParts(tsMs: Int64, randA: Int, randB: Int64): Uuid = {
-    let clampedTs = if (tsMs < intToI64(0)) intToI64(0) else tsMs;
+    let clampedTs =
+        if (tsMs < intToI64(0)) intToI64(0)
+        else if (tsMs > maxV7TimestampMs) maxV7TimestampMs
+        else tsMs;
     let hi = (clampedTs << 16) | (intToI64(7) << 12) | intToI64(randA & 0xFFF);
     let lo = setVariantRfc4122(randB);
     MkUuid { hi: hi, lo: lo }
 }
 
-/// Create a new monotonic `V7Generator` seeded from OS entropy.
+/// Create a new monotonic `V7Generator` seeded via `std.rand.fromEntropy`.
+///
+/// Platform note: on Native targets `std.rand.fromEntropy` reads OS randomness;
+/// on Geisha v0.3.0's JS target it uses a deterministic counter, so JS callers
+/// needing host/WebCrypto randomness should use `v7GeneratorFromRng`.
 pub def v7GeneratorNew(): V7Generator =
     v7GeneratorFromRng(fromEntropy())
 
@@ -307,44 +338,54 @@ pub def v7GeneratorFromRng(rng: Rng): V7Generator =
     }
 
 /// Generate the next monotonic UUID v7 from `gen` using an explicit Unix
-/// millisecond timestamp `tsMs`.
+/// millisecond timestamp `tsMs`, returning `Result Uuid UuidError`.
 ///
 /// Guarantees strict monotonic ordering even when called multiple times within
-/// the same millisecond or if the wall clock steps backward:
+/// the same millisecond or if the wall clock steps backward, and never silently
+/// wraps the 48-bit timestamp around to `0`:
+/// - When `tsMs > maxV7TimestampMs` (`281474976710655`): returns `Err(TimestampExhausted)`.
 /// - When `tsMs > lastMs`: uses `tsMs` and initializes the 12-bit counter with
 ///   11 random bits (`0..2047`, leaving MSB 0 per RFC 9562 §6.2 for headroom).
 /// - When `tsMs <= lastMs`: increments the 12-bit counter within `lastMs`;
 ///   if the counter overflows `4095`, advances `lastMs` by 1 ms and resets
-///   the counter to `0`.
-pub def v7NextAt(gen: V7Generator, tsMs: Int64): Uuid = {
-    let clampedTs = if (tsMs < intToI64(0)) intToI64(0) else tsMs;
-    let prevMs = cellGet(gen.lastMs);
-    let (randAWord, r1) = nextI64(cellGet(gen.rng));
-    let (randB, r2) = nextI64(r1);
-    cellSet(gen.rng, r2);
-
-    if (clampedTs > prevMs) {
-        // Fresh millisecond: seed 12-bit counter with MSB = 0 (11 random bits: 0..2047)
-        let seq = i64ToInt((randAWord >>> 53) & intToI64(0x7FF));
-        cellSet(gen.lastMs, clampedTs);
-        cellSet(gen.lastSeq, seq);
-        v7FromParts(clampedTs, seq, randB)
+///   the counter to `0` — unless `lastMs == maxV7TimestampMs`, in which case
+///   returns `Err(TimestampExhausted)` without wrapping.
+pub def v7NextAt(gen: V7Generator, tsMs: Int64): Result (Uuid)(UuidError) =
+    if (tsMs > maxV7TimestampMs) {
+        Err(TimestampExhausted)
     } else {
-        let nextSeq = cellGet(gen.lastSeq) + 1;
-        if (nextSeq <= 0xFFF) {
-            cellSet(gen.lastSeq, nextSeq);
-            v7FromParts(prevMs, nextSeq, randB)
+        let clampedTs = if (tsMs < intToI64(0)) intToI64(0) else tsMs;
+        let prevMs = cellGet(gen.lastMs);
+        let (randAWord, r1) = nextI64(cellGet(gen.rng));
+        let (randB, r2) = nextI64(r1);
+        cellSet(gen.rng, r2);
+
+        if (clampedTs > prevMs) {
+            // Fresh millisecond: seed 12-bit counter with MSB = 0 (11 random bits: 0..2047)
+            let seq = i64ToInt((randAWord >>> 53) & intToI64(0x7FF));
+            cellSet(gen.lastMs, clampedTs);
+            cellSet(gen.lastSeq, seq);
+            Ok(v7FromParts(clampedTs, seq, randB))
         } else {
-            let bumpedMs = prevMs + intToI64(1);
-            cellSet(gen.lastMs, bumpedMs);
-            cellSet(gen.lastSeq, 0);
-            v7FromParts(bumpedMs, 0, randB)
+            let nextSeq = cellGet(gen.lastSeq) + 1;
+            if (nextSeq <= 0xFFF) {
+                cellSet(gen.lastSeq, nextSeq);
+                Ok(v7FromParts(prevMs, nextSeq, randB))
+            } else if (prevMs >= maxV7TimestampMs) {
+                Err(TimestampExhausted)
+            } else {
+                let bumpedMs = prevMs + intToI64(1);
+                cellSet(gen.lastMs, bumpedMs);
+                cellSet(gen.lastSeq, 0);
+                Ok(v7FromParts(bumpedMs, 0, randB))
+            }
         }
     }
-}
 
-/// Generate the next monotonic UUID v7 from `gen` using `sys.time.nowMs()`.
-pub def v7Next(gen: V7Generator): Uuid =
+/// Generate the next monotonic UUID v7 from `gen` using `sys.time.nowMs()`,
+/// returning `Err(TimestampExhausted)` if the 48-bit timestamp/sequence ceiling
+/// (`281474976710655` ms, seq `4095`) is exhausted.
+pub def v7Next(gen: V7Generator): Result (Uuid)(UuidError) =
     v7NextAt(gen, nowMs())
 
 // Module-level default monotonic generator for `v7()`.
@@ -353,10 +394,23 @@ def defaultV7Gen: V7Generator = v7GeneratorNew()
 /// Generate a monotonic UUID v7 using the current wall-clock time (`sys.time.nowMs()`)
 /// and the module's default monotonic generator.
 ///
-/// For isolated or deterministic streams (e.g. tests or per-worker generators),
-/// create an explicit `V7Generator` with `v7GeneratorNew` / `v7GeneratorFromRng`.
-pub def v7(): Uuid =
-    v7Next(defaultV7Gen)
+/// Fails fast rather than silently wrapping if the 48-bit timestamp ceiling
+/// (year 10889 CE) is exhausted; use `v7Next` / `v7NextAt` to handle
+/// `Result Uuid UuidError` explicitly.
+///
+/// Platform note: on Native targets the default generator is seeded from OS
+/// randomness via `std.rand.fromEntropy`; on Geisha v0.3.0's JS target
+/// `fromEntropy` is deterministically counter-initialized, so JS callers
+/// requiring cryptographic randomness should construct a generator with
+/// `v7GeneratorFromRng`.
+pub def v7(): Uuid = match v7Next(defaultV7Gen) {
+    Ok(u) -> u,
+    Err(e) -> {
+        eprintLn("uuid.v7: " + formatUuidError(e));
+        exit(1);
+        nilUuid
+    },
+}
 
 // ============================================================================
 // Formatting (RFC 9562 Section 4)

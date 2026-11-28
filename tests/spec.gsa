@@ -2,9 +2,9 @@ use uuid.{
     Uuid, UuidVariant, UuidError, V7Generator,
     VariantNcs, VariantRfc4122, VariantMicrosoft, VariantFuture,
     InvalidLength, InvalidHexChar, InvalidSeparator, InvalidFormat,
-    InvalidByteLength, InvalidByteValue,
+    InvalidByteLength, InvalidByteValue, TimestampExhausted,
     Show, show,
-    nilUuid, maxUuid, fromParts, uuidHi, uuidLo, isNil, isMax, compareUuid,
+    nilUuid, maxUuid, maxV7TimestampMs, fromParts, uuidHi, uuidLo, isNil, isMax, compareUuid,
     version, variant, timestampMs,
     v4FromI64, v4WithRng, v4,
     v7FromParts, v7GeneratorNew, v7GeneratorFromRng, v7NextAt, v7Next, v7,
@@ -48,6 +48,15 @@ def mustParse(name: String, s: String): Uuid = match parseUuid(s) {
     Ok(u) -> u,
     Err(e) -> {
         eprintLn("FAIL [" + name + "]: unexpected parse error: " + formatUuidError(e));
+        exit(1);
+        nilUuid
+    },
+}
+
+def mustV7At(name: String, gen: V7Generator, tsMs: Int64): Uuid = match v7NextAt(gen, tsMs) {
+    Ok(u) -> u,
+    Err(e) -> {
+        eprintLn("FAIL [" + name + "]: unexpected v7 error: " + formatUuidError(e));
         exit(1);
         nilUuid
     },
@@ -161,12 +170,12 @@ def main(): Void = {
     // 5. UUID v7: same-millisecond monotonic ordering + 12-bit counter rollover (> 4096)
     let gen = v7GeneratorFromRng(fromIntSeed(12345));
     let fixedTs = expectedRfcTs;
-    let prev = cellNew(v7NextAt(gen, fixedTs));
+    let prev = cellNew(mustV7At("v7_fixed_0", gen, fixedTs));
     assertEqInt("v7_fixed_0_ver", 7, version(cellGet(prev)));
     assertTrue("v7_fixed_0_var", variant(cellGet(prev)) == VariantRfc4122);
     let k = cellNew(1);
     while (cellGet(k) < 4500) {
-        let cur = v7NextAt(gen, fixedTs);
+        let cur = mustV7At("v7_mono", gen, fixedTs);
         assertEqInt("v7_mono_ver", 7, version(cur));
         assertTrue("v7_mono_var", variant(cur) == VariantRfc4122);
         assertTrue("v7_mono_strict_lt", cellGet(prev) < cur);
@@ -181,10 +190,65 @@ def main(): Void = {
     };
 
     // 6. UUID v7: clock rollback protection
-    let afterRollback = v7NextAt(gen, fixedTs - intToI64(10000));
+    let afterRollback = mustV7At("v7_rollback", gen, fixedTs - intToI64(10000));
     assertTrue("v7_rollback_strict_lt", cellGet(prev) < afterRollback);
     assertEqInt("v7_rollback_ver", 7, version(afterRollback));
     assertTrue("v7_rollback_var", variant(afterRollback) == VariantRfc4122);
+
+    // 6b. UUID v7: 48-bit upper bound (281474976710655 ms) sequence exhaustion must NOT wrap to 0
+    assertEqI64("max_v7_ts_const", (intToI64(1) << 48) - intToI64(1), maxV7TimestampMs);
+    let maxGen = v7GeneratorFromRng(fromIntSeed(777));
+    let firstMax = mustV7At("v7_max_0", maxGen, maxV7TimestampMs);
+    match timestampMs(firstMax) {
+        Some(ts) -> assertEqI64("v7_max_0_ts", maxV7TimestampMs, ts),
+        None -> { eprintLn("FAIL [v7_max_0_ts]: expected Some"); exit(1) },
+    };
+    let prevMax = cellNew(firstMax);
+    let maxCount = cellNew(1);
+    let exhausted = cellNew(false);
+    while (cellGet(maxCount) <= 4100 && !cellGet(exhausted)) {
+        match v7NextAt(maxGen, maxV7TimestampMs) {
+            Ok(cur) -> {
+                assertEqInt("v7_max_ver", 7, version(cur));
+                assertTrue("v7_max_var", variant(cur) == VariantRfc4122);
+                assertTrue("v7_max_strict_lt", cellGet(prevMax) < cur);
+                match timestampMs(cur) {
+                    Some(ts) -> assertEqI64("v7_max_ts_stays_max", maxV7TimestampMs, ts),
+                    None -> { eprintLn("FAIL [v7_max_ts]: expected Some"); exit(1) },
+                };
+                cellSet(prevMax, cur);
+                cellSet(maxCount, cellGet(maxCount) + 1)
+            },
+            Err(err) -> {
+                assertTrue("v7_max_err_kind", err == TimestampExhausted);
+                cellSet(exhausted, true)
+            },
+        }
+    };
+    assertTrue("v7_max_must_exhaust", cellGet(exhausted));
+    assertTrue("v7_max_count_ge_2048", cellGet(maxCount) >= 2048);
+    assertTrue("v7_max_count_le_4096", cellGet(maxCount) <= 4096);
+    // Subsequent calls at maxV7TimestampMs or earlier must stay Err(TimestampExhausted), never wrap to 0
+    assertTrue("v7_max_stays_exhausted", match v7NextAt(maxGen, maxV7TimestampMs) {
+        Err(TimestampExhausted) -> true,
+        _ -> false,
+    });
+    assertTrue("v7_max_rollback_stays_exhausted", match v7NextAt(maxGen, intToI64(0)) {
+        Err(TimestampExhausted) -> true,
+        _ -> false,
+    });
+    // Input timestamp > 48-bit max is rejected immediately
+    let overGen = v7GeneratorFromRng(fromIntSeed(888));
+    assertTrue("v7_over_max_rejected", match v7NextAt(overGen, maxV7TimestampMs + intToI64(1)) {
+        Err(TimestampExhausted) -> true,
+        _ -> false,
+    });
+    // v7FromParts clamps > maxV7TimestampMs instead of wrapping to 0
+    let clampedOver = v7FromParts(maxV7TimestampMs + intToI64(1), 0, intToI64(0));
+    match timestampMs(clampedOver) {
+        Some(ts) -> assertEqI64("v7_from_parts_clamps_max", maxV7TimestampMs, ts),
+        None -> { eprintLn("FAIL [v7_from_parts_clamps]: expected Some"); exit(1) },
+    };
 
     // 7. UUID v7: real wall-clock `v7()` tight-loop monotonicity
     let tBefore = nowMs();

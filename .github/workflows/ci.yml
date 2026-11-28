@@ -81,12 +81,14 @@ jobs:
             echo "/opt/homebrew/opt/lld/bin" >> "$GITHUB_PATH"
           fi
 
-      - name: Typecheck, docs, unit tests & JS smoke check
+      - name: Format, typecheck, docs, unit tests & JS smoke check
         env:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
+          geisha fmt --check
           geisha check
           geisha doc uuid >/dev/null
           geisha test
+          geisha test --release
           geisha --src-root src --target js -o /tmp/uuid_spec.mjs tests/spec.gsa
           node /tmp/uuid_spec.mjs
