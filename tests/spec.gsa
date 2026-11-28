@@ -528,5 +528,26 @@ def main(): Void = {
     assertTrue("v7_neg_seq_var", variant(uNegSeq) == VariantRfc4122);
     assertEqInt("v7_neg_seq_next", -1, cellGet(gNegSeq.lastSeq));
 
+    // (d) Public lastSeq = 2147483647 wraps to -2147483648 (<= 0xFFF) at both maxV7TimestampMs and normal ts
+    let gMaxI32Max = MkV7Generator {
+        lastMs: cellNew(maxV7TimestampMs),
+        lastSeq: cellNew(2147483647),
+        rng: cellNew(fromIntSeed(404)),
+    };
+    let uMaxI32Max = mustV7At("v7_i32max_at_max", gMaxI32Max, maxV7TimestampMs);
+    assertEqInt("v7_i32max_at_max_ver", 7, version(uMaxI32Max));
+    assertTrue("v7_i32max_at_max_var", variant(uMaxI32Max) == VariantRfc4122);
+    assertEqInt("v7_i32max_at_max_seq", -2147483647 - 1, cellGet(gMaxI32Max.lastSeq));
+
+    let gMaxI32Norm = MkV7Generator {
+        lastMs: cellNew(intToI64(1000)),
+        lastSeq: cellNew(2147483647),
+        rng: cellNew(fromIntSeed(505)),
+    };
+    let uMaxI32Norm = mustV7At("v7_i32max_norm", gMaxI32Norm, intToI64(1000));
+    assertEqInt("v7_i32max_norm_ver", 7, version(uMaxI32Norm));
+    assertTrue("v7_i32max_norm_var", variant(uMaxI32Norm) == VariantRfc4122);
+    assertEqInt("v7_i32max_norm_seq", -2147483647 - 1, cellGet(gMaxI32Norm.lastSeq));
+
     printLn("uuid.gsa: all tests passed!")
 }

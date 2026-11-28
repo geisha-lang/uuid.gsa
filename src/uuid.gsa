@@ -480,8 +480,8 @@ verified def v7Step(
             let seq = i64ToInt((randAWord >>> 53) & intToI64(0x7FF));
             (Ok((v7FromParts(clampedTs, seq, randB), clampedTs, seq)), r2)
         } else {
-            if (prevSeq < 0xFFF) {
-                let nextSeq = prevSeq + 1;
+            if (prevSeq < 0xFFF || prevSeq == 2147483647) {
+                let nextSeq = if (prevSeq == 2147483647) (-2147483647 - 1) else (prevSeq + 1);
                 (Ok((v7FromParts(prevMs, nextSeq, randB), prevMs, nextSeq)), r2)
             } else if (prevMs >= maxTs) {
                 (Err(TimestampExhausted), r2)
