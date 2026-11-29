@@ -1,5 +1,5 @@
 use uuid.{
-    Uuid, UuidVariant, UuidError, V7Generator,
+    Uuid, UuidVariant, UuidError, V7Generator, MkV7Generator,
     VariantNcs, VariantRfc4122, VariantMicrosoft, VariantFuture,
     InvalidLength, InvalidHexChar, InvalidSeparator, InvalidFormat,
     InvalidByteLength, InvalidByteValue, TimestampExhausted, EntropyUnavailable,
@@ -13,7 +13,7 @@ use uuid.{
 }
 use std.option.{Some, None}
 use std.result.{Ok, Err}
-use std.rand.{fromIntSeed}
+use std.rand.{Rng, fromIntSeed, nextI64}
 use std.str.{intToStr, i64ToStr}
 use std.codec.{encode, VStr}
 use std.task.{spawn, await}
@@ -465,6 +465,89 @@ def main(): Void = {
     assertTrue("var_rfc", variant(mustParse("v_rfc", "00000000-0000-0000-8000-000000000000")) == VariantRfc4122);
     assertTrue("var_ms", variant(mustParse("v_ms", "00000000-0000-0000-c000-000000000000")) == VariantMicrosoft);
     assertTrue("var_fut", variant(mustParse("v_fut", "00000000-0000-0000-e000-000000000000")) == VariantFuture);
+
+    // 11. Additional contract & boundary checks (negative v7 tsMs clamp, separator positions, byte bounds)
+    let clampedNeg = v7FromParts(intToI64(-42), 0x123, intToI64(0));
+    assertEqInt("v7_neg_ver", 7, version(clampedNeg));
+    assertTrue("v7_neg_var", variant(clampedNeg) == VariantRfc4122);
+    match timestampMs(clampedNeg) {
+        Some(ts) -> assertEqI64("v7_neg_clamped_0", intToI64(0), ts),
+        None -> { eprintLn("FAIL [v7_neg_clamped_0]: expected Some"); exit(1) },
+    };
+    assertTrue("err_bad_sep_13", match parseUuid("550e8400-e29bX41d4-a716-446655440000") {
+        Err(InvalidSeparator { position: 13, byte: 88 }) -> true,
+        _ -> false,
+    });
+    assertTrue("err_braced_bad_sep", match parseUuid("{550e8400-e29b-41d4Xa716-446655440000}") {
+        Err(InvalidSeparator { position: 19, byte: 88 }) -> true,
+        _ -> false,
+    });
+    let maxBytes = toBytes(maxUuid);
+    assertEqInt("max_bytes_len", 16, arrayLen(maxBytes));
+    assertEqInt("max_byte_0", 255, arrayGet(maxBytes, 0));
+    assertEqInt("max_byte_15", 255, arrayGet(maxBytes, 15));
+
+    // 12. v7NextAt RNG writeback & negative lastSeq edge regressions
+    // (a) tsMs > maxV7TimestampMs does not advance gen.rng
+    let gOver = v7GeneratorFromRng(fromIntSeed(101));
+    assertTrue("v7_over_max_err", match v7NextAt(gOver, maxV7TimestampMs + intToI64(1)) {
+        Err(TimestampExhausted) -> true,
+        _ -> false,
+    });
+    assertTrue("v7_over_max_rng_unchanged", match (cellGet(gOver.rng), fromIntSeed(101)) {
+        (Rng(a), Rng(b)) -> a == b,
+    });
+    let gOverRef = v7GeneratorFromRng(fromIntSeed(101));
+    assertTrue("v7_over_max_next_uuid_matches_fresh",
+        mustV7At("over_after", gOver, intToI64(1000)) == mustV7At("over_ref", gOverRef, intToI64(1000)));
+
+    // (b) tsMs <= maxV7TimestampMs exhaustion still advances gen.rng twice (nextI64 x 2)
+    let gExh = MkV7Generator {
+        lastMs: cellNew(maxV7TimestampMs),
+        lastSeq: cellNew(4095),
+        rng: cellNew(fromIntSeed(202)),
+    };
+    assertTrue("v7_exh_err", match v7NextAt(gExh, maxV7TimestampMs) {
+        Err(TimestampExhausted) -> true,
+        _ -> false,
+    });
+    let (_, r1Exh) = nextI64(fromIntSeed(202));
+    let (_, r2Exh) = nextI64(r1Exh);
+    assertTrue("v7_exh_rng_advanced_twice", match (cellGet(gExh.rng), r2Exh) {
+        (Rng(a), Rng(b)) -> a == b,
+    });
+
+    // (c) Negative public lastSeq (e.g. -2 at maxV7TimestampMs) succeeds with nextSeq = -1
+    let gNegSeq = MkV7Generator {
+        lastMs: cellNew(maxV7TimestampMs),
+        lastSeq: cellNew(-2),
+        rng: cellNew(fromIntSeed(303)),
+    };
+    let uNegSeq = mustV7At("v7_neg_seq", gNegSeq, maxV7TimestampMs);
+    assertEqInt("v7_neg_seq_ver", 7, version(uNegSeq));
+    assertTrue("v7_neg_seq_var", variant(uNegSeq) == VariantRfc4122);
+    assertEqInt("v7_neg_seq_next", -1, cellGet(gNegSeq.lastSeq));
+
+    // (d) Public lastSeq = 2147483647 wraps to -2147483648 (<= 0xFFF) at both maxV7TimestampMs and normal ts
+    let gMaxI32Max = MkV7Generator {
+        lastMs: cellNew(maxV7TimestampMs),
+        lastSeq: cellNew(2147483647),
+        rng: cellNew(fromIntSeed(404)),
+    };
+    let uMaxI32Max = mustV7At("v7_i32max_at_max", gMaxI32Max, maxV7TimestampMs);
+    assertEqInt("v7_i32max_at_max_ver", 7, version(uMaxI32Max));
+    assertTrue("v7_i32max_at_max_var", variant(uMaxI32Max) == VariantRfc4122);
+    assertEqInt("v7_i32max_at_max_seq", -2147483647 - 1, cellGet(gMaxI32Max.lastSeq));
+
+    let gMaxI32Norm = MkV7Generator {
+        lastMs: cellNew(intToI64(1000)),
+        lastSeq: cellNew(2147483647),
+        rng: cellNew(fromIntSeed(505)),
+    };
+    let uMaxI32Norm = mustV7At("v7_i32max_norm", gMaxI32Norm, intToI64(1000));
+    assertEqInt("v7_i32max_norm_ver", 7, version(uMaxI32Norm));
+    assertTrue("v7_i32max_norm_var", variant(uMaxI32Norm) == VariantRfc4122);
+    assertEqInt("v7_i32max_norm_seq", -2147483647 - 1, cellGet(gMaxI32Norm.lastSeq));
 
     printLn("uuid.gsa: all tests passed!")
 }
