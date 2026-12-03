@@ -549,5 +549,5 @@ def main(): Void = {
     assertTrue("v7_i32max_norm_var", variant(uMaxI32Norm) == VariantRfc4122);
     assertEqInt("v7_i32max_norm_seq", -2147483647 - 1, cellGet(gMaxI32Norm.lastSeq));
 
-    printLn("uuid.gsa: all tests passed!")
+    printLn("uuid.sdr: all tests passed!")
 }

@@ -1,4 +1,4 @@
-// Pure-Geisha RFC 9562 UUID v4 and v7 library (`uuid`).
+// Pure-Sidra RFC 9562 UUID v4 and v7 library (`uuid`).
 //
 // Provides:
 // - `Uuid` immutable 128-bit value type (`Eq`, `Ord`, `Show`, `std.codec.Encode`)
@@ -84,7 +84,7 @@ pub data UuidError {
     /// timestamp exceeds the 48-bit maximum.
     TimestampExhausted,
     /// Default `std.rand.fromEntropy()` on this runtime was detected as a
-    /// deterministic constant-step/constant stub (e.g. Geisha v0.3.0 JS / Wasm32
+    /// deterministic constant-step/constant stub (e.g. Sidra v0.3.0 JS / Wasm32
     /// counter runtime). Use `v4WithRng`, `v4FromI64`, or `v7GeneratorFromRng`
     /// with host-supplied randomness instead.
     ///
@@ -331,7 +331,7 @@ def defaultEntropySupported: Bool = probeDefaultEntropy()
 /// constant-step / constant-value stub, meaning default `v4()`, `v7()`, and
 /// `v7GeneratorNew()` are enabled on this target runtime.
 ///
-/// Specifically, Geisha v0.3.0's JS and Wasm32 runtimes implement `fromEntropy()`
+/// Specifically, Sidra v0.3.0's JS and Wasm32 runtimes implement `fromEntropy()`
 /// as a fixed-increment counter (`+ 0x9e3779b97f4a7c15`), so consecutive deltas
 /// are identical and this returns `false` so default generators fail closed with
 /// `Err(EntropyUnavailable)` instead of emitting identical UUID sequences across
@@ -339,7 +339,7 @@ def defaultEntropySupported: Bool = probeDefaultEntropy()
 ///
 /// Limitation: this check is NOT a cryptographic proof of OS CSPRNG health. On
 /// Native targets, if Linux `/dev/urandom` or Windows `BCryptGenRandom` fails,
-/// Geisha's C runtime falls back to a monotonic-clock + PID mix whose consecutive
+/// Sidra's C runtime falls back to a monotonic-clock + PID mix whose consecutive
 /// deltas are non-constant; `supportsDefaultEntropy()` will still return `true`
 /// in that degraded Native fallback case.
 pub def supportsDefaultEntropy(): Bool = defaultEntropySupported
@@ -374,7 +374,7 @@ pub verified def v4WithRng(rng: Rng): (Uuid, Rng)
 /// (providing 122 random payload bits with version = 4 and variant = RFC 4122).
 ///
 /// Fails closed with `Err(EntropyUnavailable)` when `supportsDefaultEntropy()` is
-/// `false` (i.e. deterministic constant-step stub runtimes such as Geisha v0.3.0's
+/// `false` (i.e. deterministic constant-step stub runtimes such as Sidra v0.3.0's
 /// JS and Wasm32 targets). On those targets, inject host randomness via `v4FromI64`
 /// or `v4WithRng`. Note: on Native targets, this probe cannot detect a C-runtime
 /// clock+PID fallback if `/dev/urandom` or `BCryptGenRandom` fails.
@@ -419,7 +419,7 @@ pub verified def v7FromParts(tsMs: Int64, randA: Int, randB: Int64): Uuid
 /// Create a new monotonic `V7Generator` seeded via `std.rand.fromEntropy`.
 ///
 /// Fails closed with `Err(EntropyUnavailable)` when `supportsDefaultEntropy()` is
-/// `false` (e.g. Geisha v0.3.0's JS / Wasm32 deterministic counter stub). On those
+/// `false` (e.g. Sidra v0.3.0's JS / Wasm32 deterministic counter stub). On those
 /// targets, construct a generator with `v7GeneratorFromRng` using a host-supplied
 /// random seed. Note: cannot detect Native clock+PID fallback if OS CSPRNG fails.
 pub def v7GeneratorNew(): Result (V7Generator)(UuidError) =
@@ -531,7 +531,7 @@ def defaultV7GenCell: Cell (Option (V7Generator)) = cellNew(None)
 /// and the module's default monotonic generator.
 ///
 /// Returns `Err(EntropyUnavailable)` when `supportsDefaultEntropy()` is `false`
-/// (e.g. Geisha v0.3.0's JS / Wasm32 deterministic counter stub), or
+/// (e.g. Sidra v0.3.0's JS / Wasm32 deterministic counter stub), or
 /// `Err(TimestampExhausted)` if the 48-bit timestamp ceiling (`281474976710655` ms,
 /// seq `4095`) is exhausted. On stub runtimes, construct a generator with
 /// `v7GeneratorFromRng` and call `v7Next` / `v7NextAt`. Note: cannot detect Native
