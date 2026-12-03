@@ -494,9 +494,9 @@ def main(): Void = {
         Err(TimestampExhausted) -> true,
         _ -> false,
     });
-    assertTrue("v7_over_max_rng_unchanged", match (cellGet(gOver.rng), fromIntSeed(101)) {
-        (Rng(a), Rng(b)) -> a == b,
-    });
+    let (overActual, _) = nextI64(cellGet(gOver.rng));
+    let (overExpected, _) = nextI64(fromIntSeed(101));
+    assertTrue("v7_over_max_rng_unchanged", overActual == overExpected);
     let gOverRef = v7GeneratorFromRng(fromIntSeed(101));
     assertTrue("v7_over_max_next_uuid_matches_fresh",
         mustV7At("over_after", gOver, intToI64(1000)) == mustV7At("over_ref", gOverRef, intToI64(1000)));
@@ -513,9 +513,9 @@ def main(): Void = {
     });
     let (_, r1Exh) = nextI64(fromIntSeed(202));
     let (_, r2Exh) = nextI64(r1Exh);
-    assertTrue("v7_exh_rng_advanced_twice", match (cellGet(gExh.rng), r2Exh) {
-        (Rng(a), Rng(b)) -> a == b,
-    });
+    let (exhActual, _) = nextI64(cellGet(gExh.rng));
+    let (exhExpected, _) = nextI64(r2Exh);
+    assertTrue("v7_exh_rng_advanced_twice", exhActual == exhExpected);
 
     // (c) Negative public lastSeq (e.g. -2 at maxV7TimestampMs) succeeds with nextSeq = -1
     let gNegSeq = MkV7Generator {
