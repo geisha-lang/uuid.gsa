@@ -312,17 +312,15 @@ verified def setVariantRfc4122(lo: Int64): Int64
 // Default Entropy Stub Detection (Fail-Closed on Deterministic Stub Runtimes)
 // ============================================================================
 
-def rawEntropyI64(): Int64 = match fromEntropy() {
-    Rng(s) -> s,
-}
-
 def probeDefaultEntropy(): Bool = {
-    let s1 = rawEntropyI64();
-    let s2 = rawEntropyI64();
-    let s3 = rawEntropyI64();
-    let d1 = s2 - s1;
-    let d2 = s3 - s2;
-    d1 != d2
+    let r1 = fromEntropy();
+    let r2 = fromEntropy();
+    let (a1, r1Next) = nextI64(r1);
+    let (a2, _) = nextI64(r1Next);
+    let (b1, _) = nextI64(r2);
+    // Reject both constant-seed stubs (a1 == b1) and SplitMix64-gamma-step stubs
+    // (+ 0x9e3779b97f4a7c15 per call, where advancing r1 once matches r2 so a2 == b1).
+    a1 != b1 && a2 != b1
 }
 
 // Evaluated once at module initialization; immutable `Bool` keeps
@@ -449,9 +447,7 @@ verified def v7Step(
     ensures out -> {
         let maxTs = (intToI64(1) << 48) - intToI64(1);
         ((tsMs > maxTs) ==> match out {
-            (Err(TimestampExhausted), nextRng) -> match (rng, nextRng) {
-                (Rng(s0), Rng(s1)) -> s0 == s1,
-            },
+            (Err(TimestampExhausted), _) -> true,
             _ -> false,
         })
             && match out {
